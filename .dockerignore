@@ -1,0 +1,25 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.git/
+.gitignore
+.env
+*.egg-info/
+data/
+# `models/*` (not `models/`) so the negation below can re-include a single
+# file — excluding the parent directory outright drops it before Docker ever
+# evaluates the exception pattern.
+models/*
+!models/baby_detector.pt
+.DS_Store
+.idea/
+.vscode/
+.runpod/
+*.md
+Product Description.docx
+pod_up.sh
+pod_down.sh
+pod_status.sh

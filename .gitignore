@@ -1,0 +1,48 @@
+# Bytecode
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+.venv/
+venv/
+
+# Data never goes in the code repo - it lives in ~/Documents/nannycam-data
+data/
+test-fixtures/
+
+# Stock pretrained checkpoints auto-downloaded by Ultralytics into the repo
+# root (yolo11n.pt, yolov8s-world.pt, ...). ~62 MB of files anyone can fetch in
+# seconds, and yolov8s-world.pt is left over from the abandoned autodistill
+# experiment. Nothing of ours, so nothing to version.
+/*.pt
+
+# Models: track the canonical, manifest-described checkpoints (via Git LFS) and
+# nothing else. The legacy baby_detector*.pt files are byte-identical duplicates
+# of v5/v1, and weights are binaries git cannot delta-compress - every redundant
+# copy stays in history forever.
+models/*
+!models/MANIFEST.json
+!models/v[0-9]*.pt
+
+# RunPod session state (local cost tracking)
+.runpod/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Training runs (weights, plots, gate reports)
+model_training/runs/
+
+# Isolated env for autodistill (heavy, unrelated deps) - never share with .venv
+.venv-autolabel/
