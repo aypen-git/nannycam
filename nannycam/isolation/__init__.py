@@ -30,6 +30,10 @@ This package replaces that with four ideas, each in its own module:
     Re-reads the buffered window before a parent is woken, forwards and
     backwards. Hindsight is the one advantage the live path can never have.
 
+``health``
+    What stops UNKNOWN from becoming a quieter kind of silence. A camera that
+    cannot be read reaches the customer as a camera problem, never as nothing.
+
 The rule that must never be relaxed: ``UNKNOWN`` never becomes ``ALONE``.
 Absence of evidence is not evidence of absence, and every state here keeps
 those two apart.
@@ -42,6 +46,11 @@ from nannycam.isolation.accumulator import (
     StageEvent,
 )
 from nannycam.isolation.evidence import AdultState, AdultStateEstimator, EvidenceSample
+from nannycam.isolation.health import (
+    CameraHealthAlert,
+    CameraHealthMonitor,
+    HealthEventKind,
+)
 from nannycam.isolation.ladder import (
     AlertConfidence,
     EscalationLadder,
@@ -61,8 +70,11 @@ __all__ = [
     "AdultState",
     "AdultStateEstimator",
     "AlertConfidence",
+    "CameraHealthAlert",
+    "CameraHealthMonitor",
     "EscalationLadder",
     "EvidenceSample",
+    "HealthEventKind",
     "IsolationAccumulator",
     "IsolationAlert",
     "IsolationStage",
