@@ -1,0 +1,60 @@
+"""Isolation v1 — the decision layer between detections and an alert.
+
+The shipped logic (``nannycam.presence.IsolationMonitor``) resolves each frame to
+``adult_present`` and zeroes a five-minute timer the instant that flag is true.
+One noisy frame, in either class, destroys the count. That turns an ordinary
+probabilistic detector into a system whose output is dominated by its single
+worst frame.
+
+This package replaces that with four ideas, each in its own module:
+
+``evidence``
+    Detections are noisy; belief should not be. Asymmetric hysteresis over
+    trailing windows, so a returning adult must be *established*, not glimpsed.
+
+``accumulator``
+    Isolation is credit in seconds that accrues and decays, not a timer that
+    resets. A three-second transit through frame is not supervision and should
+    not erase four minutes.
+
+``scene`` (pending)
+    Whether the frame can be reasoned about at all. Feeds the ``UNKNOWN`` state.
+
+``ladder``
+    Reaching a state is not sending a message. Detection is sensitive;
+    notification is specific, and the retrospective verifier sits between them.
+
+The rule that must never be relaxed: ``UNKNOWN`` never becomes ``ALONE``.
+Absence of evidence is not evidence of absence, and every state here keeps
+those two apart.
+"""
+
+from nannycam.isolation.accumulator import (
+    IsolationAccumulator,
+    IsolationStage,
+    IsolationStatus,
+    StageEvent,
+)
+from nannycam.isolation.evidence import AdultState, AdultStateEstimator, EvidenceSample
+from nannycam.isolation.ladder import (
+    AlertConfidence,
+    EscalationLadder,
+    IsolationAlert,
+    LadderOutcome,
+    VerificationOutcome,
+)
+
+__all__ = [
+    "AdultState",
+    "AdultStateEstimator",
+    "AlertConfidence",
+    "EscalationLadder",
+    "EvidenceSample",
+    "IsolationAccumulator",
+    "IsolationAlert",
+    "IsolationStage",
+    "IsolationStatus",
+    "LadderOutcome",
+    "StageEvent",
+    "VerificationOutcome",
+]
