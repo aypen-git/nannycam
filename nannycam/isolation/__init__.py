@@ -24,7 +24,11 @@ This package replaces that with four ideas, each in its own module:
 
 ``ladder``
     Reaching a state is not sending a message. Detection is sensitive;
-    notification is specific, and the retrospective verifier sits between them.
+    notification is specific.
+
+``verifier``
+    Re-reads the buffered window before a parent is woken, forwards and
+    backwards. Hindsight is the one advantage the live path can never have.
 
 The rule that must never be relaxed: ``UNKNOWN`` never becomes ``ALONE``.
 Absence of evidence is not evidence of absence, and every state here keeps
@@ -51,6 +55,7 @@ from nannycam.isolation.scene import (
     SceneVerdict,
     measure,
 )
+from nannycam.isolation.verifier import RetrospectiveVerifier, VerificationResult
 
 __all__ = [
     "AdultState",
@@ -63,10 +68,12 @@ __all__ = [
     "IsolationStage",
     "IsolationStatus",
     "LadderOutcome",
+    "RetrospectiveVerifier",
     "SceneHealthAssessor",
     "SceneMetrics",
     "SceneVerdict",
     "StageEvent",
     "VerificationOutcome",
+    "VerificationResult",
     "measure",
 ]
