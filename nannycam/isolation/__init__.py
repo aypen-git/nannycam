@@ -17,8 +17,10 @@ This package replaces that with four ideas, each in its own module:
     resets. A three-second transit through frame is not supervision and should
     not erase four minutes.
 
-``scene`` (pending)
+``scene``
     Whether the frame can be reasoned about at all. Feeds the ``UNKNOWN`` state.
+    Pixel statistics catch catastrophe; detector observation quality catches
+    difficulty, and only as an aggregate over a window.
 
 ``ladder``
     Reaching a state is not sending a message. Detection is sensitive;
@@ -43,6 +45,12 @@ from nannycam.isolation.ladder import (
     LadderOutcome,
     VerificationOutcome,
 )
+from nannycam.isolation.scene import (
+    SceneHealthAssessor,
+    SceneMetrics,
+    SceneVerdict,
+    measure,
+)
 
 __all__ = [
     "AdultState",
@@ -55,6 +63,10 @@ __all__ = [
     "IsolationStage",
     "IsolationStatus",
     "LadderOutcome",
+    "SceneHealthAssessor",
+    "SceneMetrics",
+    "SceneVerdict",
     "StageEvent",
     "VerificationOutcome",
+    "measure",
 ]
