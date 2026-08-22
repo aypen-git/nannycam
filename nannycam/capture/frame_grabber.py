@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections import deque
 from pathlib import Path
 from typing import Iterator
 
 import cv2
 import numpy as np
 
+from nannycam.capture.ring_buffer import FrameRingBuffer
 from nannycam.types import Frame
 
 
@@ -31,10 +31,22 @@ class FrameGrabber:
         fps: Target frames-per-second (used for buffer sizing and clip timing).
     """
 
-    def __init__(self, source: str, buffer_seconds: int = 30, fps: int = 15) -> None:
+    def __init__(
+        self,
+        source: str,
+        buffer_seconds: int = 30,
+        fps: int = 15,
+        jpeg_quality: int | None = None,
+    ) -> None:
         self.source = source
         self.fps = fps
-        self._buffer: deque[Frame] = deque(maxlen=buffer_seconds * fps)
+        # jpeg_quality=None keeps raw frames, which is what a 30-second dev
+        # buffer wants. Production sets a quality: at the 10-minute buffer the
+        # v1 architecture calls for, raw frames are 2.05 GB per camera against
+        # 0.14 GB encoded - four raw cameras exceed an entire 8 GB device.
+        self._buffer = FrameRingBuffer(
+            seconds=buffer_seconds, fps=fps, jpeg_quality=jpeg_quality
+        )
         self._cap: cv2.VideoCapture | None = None
         self._frame_index = 0
         self._is_file = Path(source).exists()
@@ -113,17 +125,17 @@ class FrameGrabber:
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
 
-        anchor_ts = self._buffer[-1].timestamp
+        anchor_ts = self._buffer.latest().timestamp
         start_ts = anchor_ts - seconds_before
         end_ts = anchor_ts + seconds_after
 
-        selected = [f for f in self._buffer if start_ts <= f.timestamp <= end_ts]
+        selected = self._buffer.window(start_ts, end_ts)
 
         # For live streams, read forward until we cover seconds_after.
         frames_needed = int(seconds_after * self.fps)
         while (
             not self._is_file
-            and len(selected) < len([f for f in self._buffer if f.timestamp >= start_ts]) + frames_needed
+            and len(selected) < len(self._buffer.window(start_ts, float("inf"))) + frames_needed
         ):
             extra = self.read()
             if extra is None:
