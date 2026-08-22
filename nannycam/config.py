@@ -81,6 +81,168 @@ class PipelineConfig(BaseSettings):
         description="Frames after velocity spike to check baby recoil.",
     )
 
+    # ------------------------------------------------------------------
+    # Isolation v1 decision layer.
+    #
+    # Every value here is a reasoned default, not a fitted one, and the pilot
+    # exists to replace them. They live in config rather than in code so that
+    # tuning is a deployment change - the v1 architecture treats the whole set
+    # as an output of the pilot rather than an assumption carried into it.
+    #
+    # The legacy isolation_tier1/tier2_minutes above drive the old
+    # presence.IsolationMonitor and are left untouched; the new ladder below
+    # supersedes them once the v1 path is validated alongside.
+    # ------------------------------------------------------------------
+
+    detect_fps: float = Field(
+        default=5.0,
+        gt=0,
+        le=60,
+        description=(
+            "Detection rate. Not 3: IoU track association degrades as inter-frame "
+            "motion grows, and the whole decision layer depends on stable tracks."
+        ),
+    )
+    detector_confidence: float = Field(
+        default=0.35,
+        gt=0,
+        lt=1,
+        description=(
+            "Detector threshold feeding the evidence estimator. Below the 0.5 used "
+            "elsewhere on purpose: weak evidence is still evidence once aggregated, "
+            "and discarding it per-frame is irreversible."
+        ),
+    )
+    track_max_age_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=60,
+        description=(
+            "How long a track coasts unmatched before being dropped. Short by "
+            "design: a stale track holds the isolation timer reset, so if an adult "
+            "leaves while occluded it suppresses a real alert. A stale track is a "
+            "missed alert (safety); a dropped track is a false alert (nuisance)."
+        ),
+    )
+    adult_enter_window_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=600,
+        description="Trailing window for declaring an adult has returned.",
+    )
+    adult_enter_fraction: float = Field(
+        default=0.5,
+        gt=0,
+        le=1,
+        description=(
+            "Fraction of frames in the enter window needing adult evidence. This is "
+            "the transition an error turns into silence, so it is the strict one."
+        ),
+    )
+    adult_exit_window_seconds: float = Field(
+        default=20.0,
+        gt=0,
+        le=600,
+        description="Trailing window for declaring the adult has gone.",
+    )
+    adult_exit_fraction: float = Field(
+        default=0.9,
+        gt=0,
+        le=1,
+        description=(
+            "Fraction of frames in the exit window that must lack adult evidence. "
+            "Between the two conditions the state simply holds - the hysteresis band."
+        ),
+    )
+    isolation_decay_k: float = Field(
+        default=6.0,
+        ge=1,
+        le=1000,
+        description=(
+            "How fast confirmed adult presence erases isolation credit, as a "
+            "multiple of real time. At 6.0, ten seconds of adult presence erases "
+            "sixty seconds of credit and a three-second transit erases eighteen - "
+            "encoding the judgement that an adult walking past is not supervision."
+        ),
+    )
+    child_absent_grace_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=3600,
+        description="Child out of frame this long ends the episode and clears credit.",
+    )
+    ladder_possible_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        description="Credit at which an episode is worth retaining. Above the measured error floor.",
+    )
+    ladder_probable_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description="Credit at which the retrospective verifier runs.",
+    )
+    ladder_confirmed_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        description=(
+            "Credit at which a verified episode notifies. The single parameter the "
+            "pilot most needs to settle; sweep 30/60/120/300/600 before trusting it."
+        ),
+    )
+    ladder_escalated_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description="Credit at which a confirmed episode escalates to a secondary contact.",
+    )
+    unknown_notify_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "Continuous UNKNOWN before telling the customer their camera cannot be "
+            "read. Without this, UNKNOWN just relocates the silent failure."
+        ),
+    )
+    buffer_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description="Ring buffer length; supplies the +/-5 min clip and the verifier.",
+    )
+
+    @model_validator(mode="after")
+    def _ladder_is_ordered(self) -> PipelineConfig:
+        rungs = [
+            ("ladder_possible_seconds", self.ladder_possible_seconds),
+            ("ladder_probable_seconds", self.ladder_probable_seconds),
+            ("ladder_confirmed_seconds", self.ladder_confirmed_seconds),
+            ("ladder_escalated_seconds", self.ladder_escalated_seconds),
+        ]
+        for (lo_name, lo), (hi_name, hi) in zip(rungs, rungs[1:]):
+            if hi <= lo:
+                raise ValueError(
+                    f"{hi_name} must be greater than {lo_name} "
+                    f"(got {lo_name}={lo}, {hi_name}={hi})"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _hysteresis_band_exists(self) -> PipelineConfig:
+        # The two fractions count opposite things: adult_enter_fraction is the
+        # share of frames that must carry adult evidence to declare PRESENT,
+        # adult_exit_fraction the share that must lack it to declare ABSENT.
+        # Comparing them directly is meaningless. The band is the gap between
+        # (1 - exit) and enter; without one, both conditions hold in the overlap
+        # and the state is decided by evaluation order rather than by evidence.
+        tolerated = 1.0 - self.adult_exit_fraction
+        if tolerated >= self.adult_enter_fraction:
+            raise ValueError(
+                "no hysteresis band between the adult-present and adult-absent "
+                f"conditions: declaring PRESENT needs evidence in "
+                f"{self.adult_enter_fraction:.0%} of frames, but declaring ABSENT "
+                f"tolerates it in {tolerated:.0%}. Require "
+                "(1 - adult_exit_fraction) < adult_enter_fraction."
+            )
+        return self
+
     @field_validator("impact_recoil_window_frames", mode="before")
     @classmethod
     def _coerce_recoil_frames(cls, value: Any) -> Any:
