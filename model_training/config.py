@@ -171,6 +171,42 @@ OOD_BENCHMARK_CLIPS = [
 # truth, so it belongs in front of a human rather than in a pass/fail gate.
 OOD_WEAK_THRESHOLD = 0.60
 
+# Clips for evaluating the isolation FEATURE, which is a different question from
+# the one above and needs a different set.
+#
+# OOD_BENCHMARK_CLIPS is chosen to *stress* the detector - unusual framing,
+# unfamiliar scenes - because that is what exposes a narrowed backbone. Feeding
+# the same clips to a feature evaluation asks whether the product works on
+# footage the product will never see.
+#
+# That distinction is not academic. Pooling the two once produced "the model
+# hallucinates an adult in 23.8% of frames, so a 5-minute isolation alert would
+# never fire". Every one of those frames came from an instructional close-up of
+# an adult holding a newborn: the adult filled 0.90 of frame height (deployment
+# footage: 0.33), the detection was correct and high-confidence, and the COCO
+# fallback simply could not resolve the swaddled newborn as a second person. On
+# the four deployment-representative clips the rate was 0 in 440 frames.
+#
+# So: detector questions get stress clips, feature questions get footage that
+# looks like a camera on a wall.
+ISOLATION_EVAL_CLIPS = [
+    PROJECT_ROOT / "nannycam" / "test-fixtures" / "m2-res_640p.mp4",
+    DATA_ROOT_EXTERNAL / "raw" / "videos" /
+    "rapidsave.com_daycare_cctv_captures_a_babys_first_steps_and_her-9alr3xu5myof1.mp4",
+    DATA_ROOT_EXTERNAL / "raw" / "videos" /
+    "rapidsave.com_caught_on_nanny_cam_worlds_best_manny-hx455o96ogm41.mp4",
+    DATA_ROOT_EXTERNAL / "raw" / "videos" /
+    "rapidsave.com_footage_from_our_baby_cam_yesterday_hes_fine-kaqc4shef7j31.mp4",
+]
+
+# Excluded from ISOLATION_EVAL_CLIPS with the reason, so it is not silently
+# re-added by the next person who globs the directory.
+ISOLATION_EVAL_EXCLUDED = {
+    "Holding positions for newborns and babies 360P":
+        "instructional close-up; adult at 0.90 frame height, no camera-on-wall "
+        "equivalent. COCO truth fallback fails on it. Keep for detector stress.",
+}
+
 RUNS_ROOT = PROJECT_ROOT / "model_training" / "runs"
 
 # Training runs are heavy - 250 MB+ of weights, checkpoints and plots - and are

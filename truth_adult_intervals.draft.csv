@@ -1,0 +1,26 @@
+# DRAFT - machine-generated from stock COCO, NOT ground truth.
+# Watch each clip, correct the boundaries, delete this header block,
+# then rename to truth_adult_intervals.csv so eval_isolation.py picks it up.
+#
+# An interval means: an adult is present in frame from start_s to end_s.
+# Most clips need one line. A clip with no adult at all needs no line.
+#
+# Known blind spot in this draft: the rule is '2+ people in frame', so a
+# room holding several CHILDREN and no adult scores as adult-present. That
+# is a daycare, i.e. the product's core scene. Anywhere the child count is
+# high, treat the draft as unverified.
+#
+# clip_stem, start_s, end_s
+# m2-res_640p  (24.9s, COCO sees an adult for 24.7s = 99%)
+m2-res_640p,0.0,24.7
+# rapidsave.com_daycare_cctv_captures_a_babys_first_steps_and_her-9alr3xu5myof1  (49.6s, COCO sees an adult for 37.0s = 75%)
+rapidsave.com_daycare_cctv_captures_a_babys_first_steps_and_her-9alr3xu5myof1,6.0,10.0
+rapidsave.com_daycare_cctv_captures_a_babys_first_steps_and_her-9alr3xu5myof1,13.3,13.3,  # single sample - likely noise, delete unless real
+rapidsave.com_daycare_cctv_captures_a_babys_first_steps_and_her-9alr3xu5myof1,16.3,49.3
+# rapidsave.com_caught_on_nanny_cam_worlds_best_manny-hx455o96ogm41  (60.1s, COCO sees an adult for 60.0s = 100%)
+rapidsave.com_caught_on_nanny_cam_worlds_best_manny-hx455o96ogm41,0.0,60.0
+# rapidsave.com_footage_from_our_baby_cam_yesterday_hes_fine-kaqc4shef7j31  (11.5s, COCO sees an adult for 1.3s = 12%)
+#   ^ THIN: COCO rarely saw 2+ people here. Either the adult is genuinely absent most of the time, or the adult is hard to detect - which is exactly what we are trying to measure. Check by eye.
+rapidsave.com_footage_from_our_baby_cam_yesterday_hes_fine-kaqc4shef7j31,2.0,2.0,  # single sample - likely noise, delete unless real
+rapidsave.com_footage_from_our_baby_cam_yesterday_hes_fine-kaqc4shef7j31,5.3,6.7
+rapidsave.com_footage_from_our_baby_cam_yesterday_hes_fine-kaqc4shef7j31,9.7,9.7,  # single sample - likely noise, delete unless real
