@@ -34,6 +34,10 @@ This package replaces that with four ideas, each in its own module:
     What stops UNKNOWN from becoming a quieter kind of silence. A camera that
     cannot be read reaches the customer as a camera problem, never as nothing.
 
+``pipeline``
+    The flowchart in code: where the eight components have to agree with each
+    other rather than merely work alone.
+
 The rule that must never be relaxed: ``UNKNOWN`` never becomes ``ALONE``.
 Absence of evidence is not evidence of absence, and every state here keeps
 those two apart.
@@ -58,6 +62,7 @@ from nannycam.isolation.ladder import (
     LadderOutcome,
     VerificationOutcome,
 )
+from nannycam.isolation.pipeline import IsolationPipeline, PipelineOutput
 from nannycam.isolation.scene import (
     SceneHealthAssessor,
     SceneMetrics,
@@ -77,9 +82,11 @@ __all__ = [
     "HealthEventKind",
     "IsolationAccumulator",
     "IsolationAlert",
+    "IsolationPipeline",
     "IsolationStage",
     "IsolationStatus",
     "LadderOutcome",
+    "PipelineOutput",
     "RetrospectiveVerifier",
     "SceneHealthAssessor",
     "SceneMetrics",

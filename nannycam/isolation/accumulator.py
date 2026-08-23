@@ -125,6 +125,14 @@ class IsolationAccumulator:
         return self._credit
 
     @property
+    def possible_seconds(self) -> float:
+        return self._thresholds[IsolationStage.POSSIBLE]
+
+    @property
+    def probable_seconds(self) -> float:
+        return self._thresholds[IsolationStage.PROBABLE]
+
+    @property
     def stage(self) -> IsolationStage:
         return self._stage_for(self._credit)
 
@@ -193,6 +201,16 @@ class IsolationAccumulator:
             discontinuity=False,
             events=events,
         )
+
+    def set_credit(self, seconds: float) -> None:
+        """Overwrite the credit, honouring a verifier verdict.
+
+        The ladder decides and the pipeline applies: an OVERTURN demotes the
+        episode to the POSSIBLE band, a SCENE_DEGRADED clears it outright. The
+        ladder's own high-water mark is what prevents a demoted episode from
+        re-notifying as it climbs back, so this deliberately does not reset it.
+        """
+        self._credit = max(0.0, seconds)
 
     def reset(self) -> None:
         self._credit = 0.0
