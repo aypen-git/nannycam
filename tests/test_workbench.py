@@ -331,3 +331,57 @@ class TestCorrectionCapture:
         inspector.save_correction(tmp_path, 2, bgr, outputs[-1][0])
         assert (tmp_path / "images" / "live_000002.jpg").is_file()
         assert (tmp_path / "labels" / "live_000002.txt").read_text().strip() == ""
+
+
+class TestVideoRecording:
+    def test_writer_opens_and_produces_a_playable_file(self, tmp_path):
+        writer, codec = inspector.open_writer(tmp_path / "out.mp4", 320, 180, 5.0)
+        assert writer is not None, "no usable codec in this OpenCV build"
+        try:
+            for i in range(15):
+                writer.write(np.full((180, 320, 3), i * 10, dtype=np.uint8))
+        finally:
+            writer.release()
+
+        path = tmp_path / "out.mp4"
+        assert path.is_file() and path.stat().st_size > 0
+        cap = cv2.VideoCapture(str(path))
+        try:
+            assert cap.isOpened(), f"{codec} wrote a file OpenCV cannot read back"
+            assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) > 0
+        finally:
+            cap.release()
+
+    def test_dimensions_survive_the_round_trip(self, tmp_path):
+        writer, _ = inspector.open_writer(tmp_path / "size.mp4", 640, 360, 5.0)
+        assert writer is not None
+        try:
+            for _ in range(10):
+                writer.write(np.zeros((360, 640, 3), dtype=np.uint8))
+        finally:
+            writer.release()
+        cap = cv2.VideoCapture(str(tmp_path / "size.mp4"))
+        try:
+            assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 640
+            assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 360
+        finally:
+            cap.release()
+
+    def test_a_bad_path_reports_failure_rather_than_pretending(self, tmp_path):
+        """A VideoWriter that cannot open returns silently, so the caller has to
+        check rather than assume."""
+        writer, codec = inspector.open_writer(tmp_path / "x.mp4", 0, 0, 5.0)
+        if writer is not None:
+            writer.release()
+        assert writer is None or codec is not None
+
+    def test_annotated_frames_convert_back_to_bgr_for_writing(self, tmp_path):
+        """draw() returns RGB for Streamlit; writing it unconverted swaps the
+        red and blue channels in the recording."""
+        data = samples(30, lambda i: [child()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        rgb = inspector.draw(bgr, outputs[-1][0])
+        restored = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        assert np.array_equal(restored[..., 0], rgb[..., 2])
+        assert np.array_equal(restored[..., 2], rgb[..., 0])

@@ -511,6 +511,24 @@ def build_pipeline(detector, params: dict, fps: float, buffer_seconds: float, la
     )
 
 
+def open_writer(path: Path, width: int, height: int, fps: float):
+    """A VideoWriter, preferring H.264 so the file plays in a browser.
+
+    avc1 is not always present in a given OpenCV build, and a VideoWriter that
+    fails to open returns silently rather than raising -- so the fallback is
+    checked rather than assumed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for codec in ("avc1", "mp4v"):
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*codec), max(1.0, fps), (width, height)
+        )
+        if writer.isOpened():
+            return writer, codec
+        writer.release()
+    return None, None
+
+
 def save_correction(root: Path, index: int, bgr, out) -> None:
     """Write one frame plus its predictions, ready for correction in Label Studio.
 
@@ -573,10 +591,14 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
     chart_box, event_box = st.empty(), st.empty()
 
     capture_root = None
-    if p.get("capture"):
+    session_root = None
+    if p.get("capture") or p.get("record_raw") or p.get("record_annotated"):
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        capture_root = Path(p["capture_dir"]).expanduser() / f"session-{stamp}"
+        session_root = Path(p["capture_dir"]).expanduser() / f"session-{stamp}"
+    if p.get("capture"):
+        capture_root = session_root
         st.info(f"Saving frames and predictions to `{capture_root}`")
+    raw_writer = annotated_writer = None
 
     history: list[dict] = []
     events: list[dict] = []
@@ -610,6 +632,23 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
             if capture_root is not None:
                 save_correction(capture_root, index, bgr, out)
 
+            annotated = draw(bgr, out)
+            if session_root is not None and raw_writer is None and p.get("record_raw"):
+                h, w = bgr.shape[:2]
+                raw_writer, codec = open_writer(session_root / "raw.mp4", w, h, p["fps"])
+                if raw_writer is None:
+                    st.warning("Could not open a video writer; recording disabled.")
+            if session_root is not None and annotated_writer is None and p.get("record_annotated"):
+                h, w = annotated.shape[:2]
+                annotated_writer, _ = open_writer(
+                    session_root / "annotated.mp4", w, h, p["fps"]
+                )
+            if raw_writer is not None:
+                raw_writer.write(bgr)
+            if annotated_writer is not None:
+                # draw() returns RGB for Streamlit; VideoWriter wants BGR back.
+                annotated_writer.write(cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
+
             history.append({"t": elapsed, "credit": out.credit_seconds})
             for alert in out.alerts:
                 events.append({"t": f"{elapsed:.1f}s", "kind": f"tier {alert.tier}",
@@ -632,7 +671,7 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
             head[3].metric("Stage", out.stage.name)
             head[4].metric("Alerts", sum(e["kind"].startswith("tier") for e in events))
 
-            frame_box.image(draw(bgr, out), use_container_width=True)
+            frame_box.image(annotated, use_container_width=True)
             with panel_box.container():
                 stage_panel(out, pipeline.estimator.observed_fractions(), p)
             if len(history) % 5 == 0:
@@ -646,14 +685,30 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
     finally:
         cap.release()
         pipeline.close()
+        for writer in (raw_writer, annotated_writer):
+            if writer is not None:
+                writer.release()
+    st.success(f"Stopped after {index} frames.")
     if capture_root is not None and index:
-        st.success(
-            f"Stopped after {index} frames. Saved {index} images and predicted "
-            f"labels to `{capture_root}` — correct the boxes there and fold the "
-            "session into the training set."
+        st.markdown(
+            f"Frames and predicted labels in `{capture_root}` — correct the boxes "
+            "there and fold the session into the training set."
         )
-    else:
-        st.success(f"Stopped after {index} frames.")
+    if session_root is not None and (raw_writer or annotated_writer) and index:
+        written = []
+        if raw_writer is not None:
+            written.append(f"`{session_root / 'raw.mp4'}` (unannotated — use this for training)")
+        if annotated_writer is not None:
+            written.append(f"`{session_root / 'annotated.mp4'}` (boxes burnt in — for review)")
+        st.markdown("Recorded: " + ", ".join(written))
+        achieved = index / max(1e-6, time.monotonic() - started)
+        if abs(achieved - p["fps"]) / p["fps"] > 0.2:
+            st.caption(
+                f"Written at {p['fps']:.0f} fps but captured at about "
+                f"{achieved:.1f} fps, so playback runs fast. Irrelevant if you are "
+                "extracting frames for training; fix the container with "
+                f"`ffmpeg -r {achieved:.2f} -i raw.mp4 -c copy fixed.mp4` if it matters."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +778,12 @@ def sidebar() -> dict:
                 default_dir = str(_c.DATA_ROOT_EXTERNAL / "raw" / "corrections")
             except Exception:
                 default_dir = str(Path.home() / "nannycam-corrections")
+            record_raw = st.checkbox("Record video (unannotated)", value=False)
+            record_annotated = st.checkbox("Also record with boxes burnt in", value=False)
+            st.caption(
+                "Unannotated is the training asset — burnt-in boxes are the "
+                "model's guesses and would poison a future label pass."
+            )
             capture_dir = st.text_input("Folder", value=default_dir)
 
     st.sidebar.header("Model")
@@ -747,6 +808,8 @@ def sidebar() -> dict:
         "max_seconds": max_seconds,
         "capture": locals().get("capture", False),
         "capture_dir": locals().get("capture_dir", ""),
+        "record_raw": locals().get("record_raw", False),
+        "record_annotated": locals().get("record_annotated", False),
     }
 
     with st.sidebar.expander("Adult evidence (hysteresis)", expanded=True):
