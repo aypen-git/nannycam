@@ -165,6 +165,30 @@ class TestAnnotation:
         assert img.shape == bgr.shape
         assert img.dtype == np.uint8
 
+    def test_annotation_scales_with_resolution(self):
+        """A fixed 2px border renders at 0.73px once a 1920px frame is shown in a
+        700px panel, which is why live inference looked as though it detected
+        nothing. Ink must grow with the frame."""
+        outputs = inspector.replay(samples(60, lambda i: [child()]), params(), FPS)
+        out = outputs[-1][0]
+        det = out.detections[0]
+
+        def ink(width, height):
+            frame = np.full((height, width, 3), 120, dtype=np.uint8)
+            scaled = Detection(
+                class_name=det.class_name, confidence=det.confidence,
+                x1=width // 4, y1=height // 4, x2=width // 2, y2=height // 2,
+                track_id=det.track_id,
+            )
+            painted = inspector.draw(
+                frame, type(out)(**{**out.__dict__, "detections": (scaled,)})
+            )
+            return float((painted != 120).mean())
+
+        assert ink(1920, 1080) > ink(640, 360) * 0.6, (
+            "annotation must not thin out as resolution grows"
+        )
+
     def test_draw_does_not_mutate_the_source_frame(self):
         data = samples(60, lambda i: [child()])
         outputs = inspector.replay(data, params(), FPS)

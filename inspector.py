@@ -357,20 +357,54 @@ def credit_chart(df: pd.DataFrame, params: dict) -> alt.Chart:
 
 
 def draw(bgr: np.ndarray, out, scale: float = 1.0) -> np.ndarray:
+    """Annotate a frame with what the pipeline saw and decided.
+
+    Every dimension scales with frame width. A fixed 2px border is fine on a
+    640px clip and invisible on a 1920px camera feed: shown in a 700px panel it
+    renders at 0.73px and aliases away, which is why live inference looked as
+    though it were detecting nothing.
+    """
     img = bgr.copy()
+    height, width = img.shape[:2]
+    unit = max(1, round(width / 640))
+    thickness = 2 * unit
+    font_scale = 0.45 * unit
+    corner = max(12, width // 28)
+
     for det in out.detections:
         color = CHILD_BGR if det.class_name == "child" else ADULT_BGR
-        cv2.rectangle(img, (det.x1, det.y1), (det.x2, det.y2), color, 2)
-        tag = f"#{det.track_id} {det.class_name} {det.confidence:.2f}"
-        cv2.putText(img, tag, (det.x1, max(14, det.y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+        x1, y1, x2, y2 = det.x1, det.y1, det.x2, det.y2
 
-    banner = f"{out.stage.name}  credit {out.credit_seconds:5.1f}s  adult {out.adult_state.value}"
+        # A light full box plus heavy corner brackets: the box says where, the
+        # brackets stay readable once the panel scales the image down.
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, max(1, unit))
+        for cx, dx in ((x1, 1), (x2, -1)):
+            for cy, dy in ((y1, 1), (y2, -1)):
+                cv2.line(img, (cx, cy), (cx + dx * corner, cy), color, thickness)
+                cv2.line(img, (cx, cy), (cx, cy + dy * corner), color, thickness)
+
+        label = f"{det.class_name} {det.confidence:.2f}"
+        if det.track_id is not None:
+            label = f"#{det.track_id} {label}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, unit)
+        pad = 4 * unit
+        chip_top = max(0, y1 - th - 2 * pad)
+        cv2.rectangle(img, (x1, chip_top), (x1 + tw + 2 * pad, chip_top + th + 2 * pad),
+                      color, -1)
+        cv2.putText(img, label, (x1 + pad, chip_top + th + pad // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, (20, 20, 20), unit, cv2.LINE_AA)
+
+    banner = f"{out.stage.name}   credit {out.credit_seconds:5.1f}s   adult {out.adult_state.value}"
     if not out.scene_healthy:
-        banner += "  [SCENE UNREADABLE]"
-    cv2.rectangle(img, (0, 0), (img.shape[1], 26), (24, 24, 24), -1)
-    cv2.putText(img, banner, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                (240, 240, 240), 1, cv2.LINE_AA)
+        banner += "   [SCENE UNREADABLE]"
+    bar = max(24, int(34 * unit * 0.8))
+    cv2.rectangle(img, (0, 0), (width, bar), (24, 24, 24), -1)
+    if out.stage.name != "IDLE":
+        # A stripe in the stage colour, so escalation is visible without reading.
+        cv2.rectangle(img, (0, 0), (max(4, 6 * unit), bar), (46, 58, 163), -1)
+    cv2.putText(img, banner, (10 * unit, int(bar * 0.7)), cv2.FONT_HERSHEY_SIMPLEX,
+                0.5 * unit, (240, 240, 240), unit, cv2.LINE_AA)
+
     if scale != 1.0:
         img = cv2.resize(img, None, fx=scale, fy=scale)
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
