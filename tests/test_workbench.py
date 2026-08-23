@@ -180,10 +180,25 @@ class TestLiveSources:
         assert cameras, "no capture devices reported"
         assert all(isinstance(i, int) and isinstance(n, str) and n for i, n in cameras)
 
-    def test_indices_are_contiguous_from_zero(self):
-        """The name list is only useful if position matches the OpenCV index."""
+    def test_indices_come_from_the_enumeration_not_from_position(self):
+        """Position is not the index, and assuming it was mis-mapped the picker.
+
+        macOS has three disagreeing enumerations: system_profiler omits virtual
+        and Desk View devices, ffmpeg reports AVFoundation's ordering, and
+        OpenCV's index matches neither reliably. The index must be parsed from
+        the enumeration rather than inferred from list position.
+        """
         cameras = inspector.list_cameras.__wrapped__()
-        assert [i for i, _ in cameras] == list(range(len(cameras)))
+        assert all(isinstance(i, int) and i >= 0 for i, _ in cameras)
+        assert len({i for i, _ in cameras}) == len(cameras), "duplicate indices"
+
+    def test_probe_reports_every_index_it_tried(self):
+        """Including the ones that failed -- a missing row reads as a bug."""
+        probes = inspector.probe_devices(max_index=3)
+        assert [i for i, _, _ in probes] == [0, 1, 2]
+        for _, jpeg, note in probes:
+            assert note, "every probe needs a reason or a resolution"
+            assert jpeg is None or isinstance(jpeg, bytes)
 
     def test_a_file_path_opens_as_a_source(self):
         """Lets the live loop be exercised without a camera or a permission grant."""

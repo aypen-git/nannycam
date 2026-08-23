@@ -80,32 +80,68 @@ STATE_COLOR = {
 
 @st.cache_data(ttl=30, show_spinner=False)
 def list_cameras() -> list[tuple[int, str]]:
-    """Attached capture devices as (index, name), in the order OpenCV sees them.
+    """Capture devices as (index, name), from ffmpeg's AVFoundation enumeration.
 
-    An iPhone on the same Apple ID shows up here through Continuity Camera and
-    behaves like any other webcam, which makes it the cheapest possible stand-in
-    for a wall-mounted CCTV feed: real optics, real lighting, real motion, real
-    streaming latency. The live path has no other test coverage.
+    Names here are a *hint*, not a mapping. Three different enumerations exist on
+    macOS and they disagree: system_profiler misses virtual and Desk View
+    devices entirely, ffmpeg reports AVFoundation's own ordering, and OpenCV's
+    index is neither reliably. Selecting "FaceTime HD Camera (index 1)" on this
+    machine opens the OBS Virtual Camera.
 
-    Names come from system_profiler because "Black iPhone Camera" is a far more
-    useful thing to choose from a list than "index 2".
+    So the index is what gets opened and the name only narrows the search. Use
+    probe_devices() to see what an index actually shows before trusting it.
     """
     if platform.system() != "Darwin":
-        return [(i, f"Camera {i}") for i in range(4)]
+        return [(i, f"Camera {i}") for i in range(5)]
     try:
         out = subprocess.run(
-            ["system_profiler", "SPCameraDataType"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout
+            ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            capture_output=True, text=True, timeout=15,
+        ).stderr
     except (OSError, subprocess.SubprocessError):
-        return [(i, f"Camera {i}") for i in range(4)]
+        out = ""
 
-    names = [
-        line.strip().rstrip(":")
-        for line in out.splitlines()
-        if line.strip().endswith(":") and line.startswith("    ") and not line.startswith("      ")
-    ]
-    return list(enumerate(names)) or [(i, f"Camera {i}") for i in range(4)]
+    devices: list[tuple[int, str]] = []
+    in_video = False
+    for line in out.splitlines():
+        if "AVFoundation video devices" in line:
+            in_video = True
+            continue
+        if "AVFoundation audio devices" in line:
+            break
+        if in_video and "] [" in line:
+            head, _, name = line.rpartition("] ")
+            index = head.rsplit("[", 1)[-1].rstrip("]")
+            if index.isdigit():
+                devices.append((int(index), name.strip()))
+    return devices or [(i, f"Camera {i}") for i in range(5)]
+
+
+def probe_devices(max_index: int = 6) -> list[tuple[int, bytes | None, str]]:
+    """Open each index and grab one frame, so a device can be chosen by sight.
+
+    The only trustworthy way to answer "which index is my iPhone". Every naming
+    source on macOS disagrees with OpenCV's indexing, and a thumbnail settles it
+    in a way a label cannot.
+    """
+    results: list[tuple[int, bytes | None, str]] = []
+    for index in range(max_index):
+        cap = open_source(index)
+        try:
+            if not cap.isOpened():
+                results.append((index, None, "will not open"))
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                results.append((index, None, "opened, no frame"))
+                continue
+            h, w = frame.shape[:2]
+            scaled = cv2.resize(frame, (240, max(1, int(240 * h / w))))
+            jpeg = cv2.imencode(".jpg", scaled, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+            results.append((index, jpeg, f"{w}x{h}"))
+        finally:
+            cap.release()
+    return results
 
 
 def open_source(source: int | str) -> cv2.VideoCapture:
@@ -580,15 +616,21 @@ def sidebar() -> dict:
         kind = st.sidebar.radio("Feed", ["Attached camera", "RTSP / HTTP stream"])
         if kind == "Attached camera":
             cameras = list_cameras()
-            picked = st.sidebar.selectbox(
-                "Device", cameras, format_func=lambda c: f"{c[1]}  (index {c[0]})"
+            names = {i: n for i, n in cameras}
+            index = st.sidebar.number_input(
+                "Device index", min_value=0, max_value=9,
+                value=min((i for i, _ in cameras), default=0), step=1,
             )
-            live_source, live_label = picked[0], picked[1]
-            if "iPhone" in picked[1]:
-                st.sidebar.success(
-                    "Continuity Camera: lock the phone, rear camera facing the scene, "
-                    "and prop it where a wall camera would sit."
-                )
+            live_source = int(index)
+            live_label = names.get(live_source, f"index {live_source}")
+            st.sidebar.caption(
+                "Reported names, which may not match what an index opens:\n"
+                + "\n".join(f"- `{i}` {n}" for i, n in cameras)
+            )
+            st.sidebar.warning(
+                "macOS names and OpenCV indices disagree. Use **Identify cameras** "
+                "on the main panel to see what each index actually shows."
+            )
         else:
             url = st.sidebar.text_input("Stream URL", value="rtsp://")
             live_source, live_label = url, url
@@ -670,9 +712,30 @@ def main() -> None:
             "streaming: variable frame arrival, inference that may not keep up, and a "
             "ring buffer filling in real time."
         )
-        if st.button("Start live run", type="primary"):
+        start, identify = st.columns([1, 1])
+        go = start.button("Start live run", type="primary")
+        if identify.button("Identify cameras"):
+            with st.spinner("Opening each index in turn…"):
+                probes = probe_devices()
+            names = dict(list_cameras())
+            st.caption(
+                "One frame from each index. Whichever picture is your iPhone, that "
+                "is the index to use — the reported name may say otherwise."
+            )
+            for row in range(0, len(probes), 3):
+                for column, (index, jpeg, note) in zip(
+                    st.columns(3), probes[row:row + 3]
+                ):
+                    label = names.get(index, "unknown")
+                    if jpeg is None:
+                        column.markdown(f"**index {index}** — {label}")
+                        column.info(note)
+                    else:
+                        column.image(jpeg, caption=f"index {index} · {label} · {note}",
+                                     use_container_width=True)
+        if go:
             render_live(p["live_source"], p["live_label"], p, p["max_seconds"])
-        else:
+        elif not identify:
             st.info("Set your parameters in the sidebar, then start the run.")
         return
 
