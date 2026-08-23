@@ -469,7 +469,10 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
     )
     pipeline = build_pipeline(detector, p, p["fps"], 600.0, label)
 
-    head = st.columns(5)
+    # Placeholders, not the columns themselves. Calling .metric() on a column
+    # appends a new element every frame; only an st.empty() swaps its content in
+    # place, and without these the page grows a fresh metrics row per frame.
+    head = [column.empty() for column in st.columns(5)]
     slot_frame, slot_panel = st.columns([3, 4])
     frame_box, panel_box = slot_frame.empty(), slot_panel.empty()
     chart_box, event_box = st.empty(), st.empty()
@@ -511,9 +514,16 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
                 events.append({"t": f"{elapsed:.1f}s", "kind": alert.kind.value,
                                "detail": alert.message})
 
-            achieved = index / elapsed if elapsed > 0 else 0.0
+            # Ignore the first sample: elapsed is ~0 there, so the division
+            # reports an FPS the camera never delivered.
+            achieved = index / elapsed if elapsed > 0.5 else float("nan")
             head[0].metric("Elapsed", f"{elapsed:.0f}s")
-            head[1].metric("Achieved FPS", f"{achieved:.1f}", f"target {p['fps']:.0f}")
+            head[1].metric(
+                "Achieved FPS",
+                "—" if achieved != achieved else f"{achieved:.1f}",
+                f"target {p['fps']:.0f}",
+                delta_color="off",
+            )
             head[2].metric("Credit", f"{out.credit_seconds:.1f}s")
             head[3].metric("Stage", out.stage.name)
             head[4].metric("Alerts", sum(e["kind"].startswith("tier") for e in events))
