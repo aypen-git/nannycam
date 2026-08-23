@@ -284,3 +284,50 @@ class TestLiveAndReplayShareConstruction:
         assert live_like[-1].credit_seconds == pytest.approx(
             replayed[-1][0].credit_seconds, abs=0.01
         )
+
+
+class TestCorrectionCapture:
+    """Live sessions must be able to feed the training set, in the format the
+    annotator already uses."""
+
+    def test_writes_image_and_label_side_by_side(self, tmp_path):
+        data = samples(30, lambda i: [child(), adult()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        inspector.save_correction(tmp_path, 7, bgr, outputs[-1][0])
+        assert (tmp_path / "images" / "live_000007.jpg").is_file()
+        assert (tmp_path / "labels" / "live_000007.txt").is_file()
+
+    def test_labels_are_yolo_normalised(self, tmp_path):
+        data = samples(30, lambda i: [child(), adult()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        inspector.save_correction(tmp_path, 0, bgr, outputs[-1][0])
+        rows = (tmp_path / "labels" / "live_000000.txt").read_text().split("\n")
+        rows = [r for r in rows if r.strip()]
+        assert rows
+        for row in rows:
+            parts = row.split()
+            assert len(parts) == 5
+            assert parts[0] in {"0", "1"}, "class must be the child/adult id"
+            assert all(0.0 <= float(v) <= 1.0 for v in parts[1:]), "not normalised"
+
+    def test_class_ids_match_the_training_config(self, tmp_path):
+        from model_training import config as tconfig
+
+        data = samples(30, lambda i: [child()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        inspector.save_correction(tmp_path, 1, bgr, outputs[-1][0])
+        row = (tmp_path / "labels" / "live_000001.txt").read_text().split()
+        assert int(row[0]) == tconfig.CHILD_ID
+
+    def test_a_frame_with_no_detections_still_saves(self, tmp_path):
+        """An empty room is a valid training example, and silently skipping it
+        would bias the captured set toward frames the model already fires on."""
+        data = samples(30, lambda i: [])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        inspector.save_correction(tmp_path, 2, bgr, outputs[-1][0])
+        assert (tmp_path / "images" / "live_000002.jpg").is_file()
+        assert (tmp_path / "labels" / "live_000002.txt").read_text().strip() == ""

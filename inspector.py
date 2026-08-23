@@ -511,6 +511,31 @@ def build_pipeline(detector, params: dict, fps: float, buffer_seconds: float, la
     )
 
 
+def save_correction(root: Path, index: int, bgr, out) -> None:
+    """Write one frame plus its predictions, ready for correction in Label Studio.
+
+    Predictions are saved in YOLO format so an annotator adjusts existing boxes
+    rather than drawing from scratch, and the frames worth keeping are precisely
+    the ones the model got wrong -- which is why this saves what the model
+    *said* rather than nothing at all.
+    """
+    (root / "images").mkdir(parents=True, exist_ok=True)
+    (root / "labels").mkdir(parents=True, exist_ok=True)
+    stem = f"live_{index:06d}"
+    cv2.imwrite(str(root / "images" / f"{stem}.jpg"), bgr,
+                [cv2.IMWRITE_JPEG_QUALITY, 92])
+    height, width = bgr.shape[:2]
+    lines = []
+    for det in out.detections:
+        cls = 0 if det.class_name == "child" else 1
+        cx = (det.x1 + det.x2) / 2 / width
+        cy = (det.y1 + det.y2) / 2 / height
+        w = (det.x2 - det.x1) / width
+        h = (det.y2 - det.y1) / height
+        lines.append(f"{cls} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
+    (root / "labels" / f"{stem}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
+
+
 def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> None:
     """Stream a live source through the pipeline, exactly as production would.
 
@@ -547,6 +572,12 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
     frame_box, panel_box = slot_frame.empty(), slot_panel.empty()
     chart_box, event_box = st.empty(), st.empty()
 
+    capture_root = None
+    if p.get("capture"):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        capture_root = Path(p["capture_dir"]).expanduser() / f"session-{stamp}"
+        st.info(f"Saving frames and predictions to `{capture_root}`")
+
     history: list[dict] = []
     events: list[dict] = []
     started = time.monotonic()
@@ -575,6 +606,9 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
             elapsed = time.monotonic() - started
             out = pipeline.process(Frame(index=index, timestamp=elapsed, bgr=bgr))
             index += 1
+
+            if capture_root is not None:
+                save_correction(capture_root, index, bgr, out)
 
             history.append({"t": elapsed, "credit": out.credit_seconds})
             for alert in out.alerts:
@@ -612,7 +646,14 @@ def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> N
     finally:
         cap.release()
         pipeline.close()
-    st.success(f"Stopped after {index} frames.")
+    if capture_root is not None and index:
+        st.success(
+            f"Stopped after {index} frames. Saved {index} images and predicted "
+            f"labels to `{capture_root}` — correct the boxes there and fold the "
+            "session into the training set."
+        )
+    else:
+        st.success(f"Stopped after {index} frames.")
 
 
 # ---------------------------------------------------------------------------
@@ -669,6 +710,20 @@ def sidebar() -> dict:
             url = st.sidebar.text_input("Stream URL", value="rtsp://")
             live_source, live_label = url, url
         max_seconds = st.sidebar.slider("Run for (seconds)", 10.0, 600.0, 60.0, 10.0)
+        with st.sidebar.expander("Capture for training", expanded=False):
+            capture = st.checkbox("Save frames + predictions", value=False)
+            st.caption(
+                "Writes each frame with the model's own boxes in YOLO format, so "
+                "an annotator corrects rather than draws. The frames worth keeping "
+                "are the ones the model got wrong."
+            )
+            try:
+                from model_training import config as _c
+
+                default_dir = str(_c.DATA_ROOT_EXTERNAL / "raw" / "corrections")
+            except Exception:
+                default_dir = str(Path.home() / "nannycam-corrections")
+            capture_dir = st.text_input("Folder", value=default_dir)
 
     st.sidebar.header("Model")
     choices = registry.available()
@@ -690,6 +745,8 @@ def sidebar() -> dict:
         "clip": clip, "model": model, "fps": fps, "conf": conf,
         "mode": mode, "live_source": live_source, "live_label": live_label,
         "max_seconds": max_seconds,
+        "capture": locals().get("capture", False),
+        "capture_dir": locals().get("capture_dir", ""),
     }
 
     with st.sidebar.expander("Adult evidence (hysteresis)", expanded=True):
