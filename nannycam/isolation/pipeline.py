@@ -60,6 +60,11 @@ class PipelineOutput:
     timestamp: float
     frame_index: int
     detections: tuple[Detection, ...] = ()
+    raw_detection_count: int = 0
+    adult_evidence: float = 0.0
+    accruing: bool = False
+    frozen: bool = False
+    verification_pending: bool = False
     scene_healthy: bool = True
     scene_reasons: tuple[str, ...] = ()
     windowed_confidence: float | None = None
@@ -194,6 +199,11 @@ class IsolationPipeline:
             timestamp=frame.timestamp,
             frame_index=frame.index,
             detections=tuple(tracked),
+            raw_detection_count=len(raw),
+            adult_evidence=max(adults, default=0.0),
+            accruing=status.accruing,
+            frozen=status.frozen,
+            verification_pending=self._pending is not None,
             scene_healthy=verdict.healthy,
             scene_reasons=verdict.reasons,
             windowed_confidence=verdict.windowed_confidence,

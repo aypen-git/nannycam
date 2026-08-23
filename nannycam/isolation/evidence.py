@@ -124,6 +124,23 @@ class AdultStateEstimator:
     def state(self) -> AdultState:
         return self._state
 
+    def observed_fractions(self) -> tuple[float | None, float | None]:
+        """Share of each trailing window carrying adult evidence, for display.
+
+        The two numbers the state is actually derived from. Exposed because a
+        state with no visible reason is untunable: "ABSENT" tells an operator
+        nothing, "adult seen in 8% of the last 20s, needs under 10%" tells them
+        which way to move the threshold. ``None`` means the window is too thin
+        to support a claim.
+        """
+        if not self._window:
+            return (None, None)
+        now = self._window[-1][0]
+        return (
+            self._fraction(now, self.enter_window_seconds),
+            self._fraction(now, self.exit_window_seconds),
+        )
+
     def update(self, sample: EvidenceSample) -> AdultState:
         """Fold one sample in and return the resulting state."""
         if not sample.scene_healthy:

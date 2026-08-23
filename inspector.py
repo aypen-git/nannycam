@@ -1,24 +1,36 @@
-"""Streamlit workbench for the baby-alone (isolation) detector.
+"""Workbench for the v1 isolation pipeline — every stage, every frame, visible.
 
-Dev tool to eyeball and tune the Stage-1 anchor feature: is a baby alone in the
-room, with no adult, for longer than a configurable duration?
+Not a demo. This is the instrument you tune the system on, so it is built around
+one property: **detection runs once, decisions replay instantly.**
 
-* **Upload mode (dev)** — drop in a clip, scrub frames, watch presence + the
-  isolation timer, and see the alert banner fire. Detection runs once and is
-  cached, so moving the duration sliders re-evaluates instantly.
-* **Live mode (prod-shaped)** — point it at an RTSP URL or webcam index and it
-  runs the exact same detection code as a real-time loop, firing the notifier
-  (banner now; Telegram/webhook via AlertDispatcher when credentials are set).
+Inference over a clip is the expensive part and it does not depend on any
+decision-layer setting. So the detector pass is cached, and every parameter
+below it - hysteresis windows, decay rate, ladder thresholds, scene floors -
+re-runs the whole decision path from cached detections in milliseconds. Move a
+slider, see the credit curve change. That loop is what makes thresholds
+tunable by eye rather than by argument, and it matters because every default in
+the v1 architecture is reasoned rather than fitted, and the pilot has to replace
+them.
+
+The layout follows the data. Per frame the pipeline is::
+
+    detector -> scene health -> tracker -> evidence -> accumulator -> ladder
+                     |                                                  |
+                camera health                                       verifier
+
+and the Stage-by-stage panel shows exactly that chain for whichever frame is
+selected, with the numbers each stage decided on. A state with no visible reason
+is untunable: "ABSENT" tells you nothing, "adult seen in 8% of the last 20 s,
+needs under 10%" tells you which way to move the threshold.
 
 Run: ``streamlit run inspector.py``
 """
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
-import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import altair as alt
@@ -30,370 +42,515 @@ import streamlit as st
 _ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_ROOT))
 
-from nannycam.alerts import AlertDispatcher  # noqa: E402
-from nannycam.baby_alone import (  # noqa: E402
-    BabyAloneStatus,
-    evaluate_isolation,
-    run_presence,
-    stream_baby_alone,
-)
-from nannycam.config import ConfigError, PipelineConfig, load_config  # noqa: E402
-from nannycam.detect import PersonBabyDetector  # noqa: E402
-from nannycam.detect import registry  # noqa: E402
-from nannycam.notify import BabyAloneAlert, BabyAloneNotifier  # noqa: E402
+from nannycam.detect import PersonBabyDetector, registry  # noqa: E402
+from nannycam.isolation.accumulator import IsolationAccumulator, IsolationStage  # noqa: E402
+from nannycam.isolation.evidence import AdultState, AdultStateEstimator  # noqa: E402
+from nannycam.isolation.health import CameraHealthMonitor  # noqa: E402
+from nannycam.isolation.ladder import EscalationLadder  # noqa: E402
+from nannycam.isolation.pipeline import IsolationPipeline  # noqa: E402
+from nannycam.isolation.scene import SceneHealthAssessor  # noqa: E402
+from nannycam.isolation.verifier import RetrospectiveVerifier  # noqa: E402
+from nannycam.tracker import Tracker  # noqa: E402
+from nannycam.types import Detection, Frame  # noqa: E402
 
-_BABY_COLOR_BGR = (212, 234, 94)   # cyan-green
-_ADULT_COLOR_BGR = (32, 176, 255)  # amber
+CHILD_BGR = (212, 234, 94)
+ADULT_BGR = (32, 176, 255)
 
-
-def _default_config() -> PipelineConfig:
-    try:
-        return load_config()
-    except ConfigError:
-        return PipelineConfig.model_construct()
-
-
-def _tmp_path(uploaded) -> Path:
-    key = f"_tmp_{uploaded.file_id}"
-    if key not in st.session_state:
-        suffix = Path(uploaded.name).suffix or ".mp4"
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-        tmp.write(uploaded.getvalue())
-        tmp.close()
-        st.session_state[key] = tmp.name
-    return Path(st.session_state[key])
+STAGE_COLOR = {
+    "IDLE": "#9AA5A0",
+    "POSSIBLE": "#3E7A4E",
+    "PROBABLE": "#9C6316",
+    "CONFIRMED": "#A33A2E",
+    "ESCALATED": "#6B1E17",
+}
+STATE_COLOR = {
+    "present": "#2C6A5E",
+    "absent": "#A33A2E",
+    "unknown": "#6A5F8C",
+}
 
 
-def _probe(path: Path) -> tuple[int, float]:
-    cap = cv2.VideoCapture(str(path))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 15.0
-    cap.release()
-    return total, fps
+# ---------------------------------------------------------------------------
+# Phase 1 — the expensive pass, cached
+# ---------------------------------------------------------------------------
 
 
-def _frame_at(path: Path, index: int) -> np.ndarray | None:
-    cap = cv2.VideoCapture(str(path))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, index)
-    ok, bgr = cap.read()
-    cap.release()
-    return bgr if ok else None
+@dataclass
+class Sample:
+    """One decoded frame's detector output, independent of every threshold."""
+
+    index: int
+    timestamp: float
+    detections: list[Detection]
+    jpeg: bytes
 
 
-def _draw_boxes(bgr: np.ndarray, status: BabyAloneStatus) -> np.ndarray:
-    canvas = bgr.copy()
-    for d in status.detections:
-        color = _BABY_COLOR_BGR if d.class_name == "child" else _ADULT_COLOR_BGR
-        cv2.rectangle(canvas, (d.x1, d.y1), (d.x2, d.y2), color, 2)
-        label = f"{d.class_name} {d.confidence:.2f}"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-        ty = max(d.y1, th + 6)
-        cv2.rectangle(canvas, (d.x1, ty - th - 6), (d.x1 + tw + 6, ty), color, -1)
-        cv2.putText(canvas, label, (d.x1 + 3, ty - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (10, 10, 10), 1, cv2.LINE_AA)
-    return canvas
+@st.cache_data(show_spinner=False)
+def detect_pass(clip: str, model_path: str, imgsz: int, conf: float, fps: float) -> list[Sample]:
+    """Decode and detect once. Cached on everything that could change the result.
 
-
-def _annotated_video(path: Path, statuses: list, fps: float, skip: int, out_path: Path) -> Path | None:
-    """Render the detected frames into a playable MP4 with boxes and status burnt in.
-
-    Written at the *sampled* rate (fps/skip) rather than the source rate, so the
-    clip runs in real time: only every Nth frame was ever analysed, and stretching
-    them to the original frame rate would imply detections we never made.
-
-    avc1 (H.264) specifically - OpenCV will happily write mp4v, but browsers
-    mostly refuse to play it, which looks like a broken player rather than a
-    codec problem.
+    Frames come back JPEG-encoded rather than raw so a long clip does not park
+    a gigabyte in the cache - the same reasoning as the production ring buffer.
     """
-    first = _frame_at(path, statuses[0].frame_index)
-    if first is None:
-        return None
-    height, width = first.shape[:2]
-    writer = cv2.VideoWriter(
-        str(out_path), cv2.VideoWriter_fourcc(*"avc1"), max(fps / max(skip, 1), 1.0), (width, height)
-    )
-    if not writer.isOpened():
-        return None
+    detector = PersonBabyDetector(model_path, confidence_threshold=conf, device="cpu")
+    cap = cv2.VideoCapture(clip)
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    step = max(1, round(src_fps / fps))
 
-    cap = cv2.VideoCapture(str(path))
-    try:
-        for status in statuses:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, status.frame_index)
-            ok, bgr = cap.read()
-            if not ok:
-                continue
-            frame = _draw_boxes(bgr, status)
-            if status.alone:
-                label = f"ALONE {status.isolation_elapsed_seconds:.0f}s"
-                colour = (60, 60, 255)
-            elif status.baby_present:   # feature vocabulary; the CLASS is "child"
-                label = "child + adult" if status.adult_present else "child"
-                colour = (80, 220, 80)
-            else:
-                label = "adult only" if status.adult_present else "no one"
-                colour = (200, 200, 200)
-            # Scale the overlay to the frame, not to fixed pixels. Our clips run
-            # from 356x640 portrait to 1920x1080, and a 34px bar with 0.7 font is
-            # unreadably small on one and cartoonishly large on the other.
-            scale = max(0.35, min(1.0, width / 1000))
-            bar_h = max(18, int(28 * scale) + 8)
-            cv2.rectangle(frame, (0, 0), (width, bar_h), (0, 0, 0), -1)
-            cv2.putText(frame, f"{status.frame_index:>5}  {label}",
-                        (int(8 * scale) + 2, bar_h - int(8 * scale)),
-                        cv2.FONT_HERSHEY_SIMPLEX, scale * 0.7, colour,
-                        max(1, int(2 * scale)), cv2.LINE_AA)
-            writer.write(frame)
-    finally:
-        cap.release()
-        writer.release()
-    return out_path if out_path.exists() and out_path.stat().st_size > 0 else None
-
-
-def _status_line(status: BabyAloneStatus, tier1_s: float, tier2_s: float) -> None:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("baby_present", "yes" if status.baby_present else "no")
-    c2.metric("adult_present", "yes" if status.adult_present else "no")
-    c3.metric("alone for (s)", f"{status.isolation_elapsed_seconds:.1f}")
-    tier_txt = {0: "ok", 1: "ALERT", 2: "ESCALATED"}[status.tier]
-    c4.metric("tier", tier_txt)
-
-    if status.tier >= 2:
-        st.error(f"🚨 Baby alone {status.isolation_elapsed_seconds:.0f}s — past escalation ({tier2_s:.0f}s)")
-    elif status.tier == 1:
-        st.warning(f"⚠️ Baby alone {status.isolation_elapsed_seconds:.0f}s — past alert threshold ({tier1_s:.0f}s)")
-    elif status.alone:
-        st.info(f"Baby alone {status.isolation_elapsed_seconds:.0f}s — below alert threshold ({tier1_s:.0f}s)")
-    else:
-        st.success("Baby not alone (no baby in frame, or an adult is present)")
-
-
-def _timeline(statuses: list[BabyAloneStatus], tier1_s: float, tier2_s: float) -> None:
-    df = pd.DataFrame(
-        {
-            "time_s": [round(s.timestamp, 2) for s in statuses],
-            "alone_seconds": [s.isolation_elapsed_seconds for s in statuses],
-            "alone": [s.alone for s in statuses],
-        }
-    )
-    base = alt.Chart(df)
-    area = base.mark_area(opacity=0.5, color="#5eead4").encode(
-        x=alt.X("time_s:Q", title="clip time (s)"),
-        y=alt.Y("alone_seconds:Q", title="continuous seconds alone"),
-    )
-    t1 = alt.Chart(pd.DataFrame({"y": [tier1_s]})).mark_rule(color="#ffb020", strokeDash=[6, 3]).encode(y="y:Q")
-    t2 = alt.Chart(pd.DataFrame({"y": [tier2_s]})).mark_rule(color="#ff5d5d", strokeDash=[6, 3]).encode(y="y:Q")
-    st.altair_chart((area + t1 + t2).properties(height=240), use_container_width=True)
-
-
-def _render_banner(alerts: list[BabyAloneAlert]) -> None:
-    if not alerts:
-        return
-    st.subheader("🔔 Baby-alone notifications")
-    for a in alerts:
-        (st.error if a.tier >= 2 else st.warning)(
-            f"[{a.timestamp:.0f}s] {a.message}  ·  source: {a.source_label}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Upload (dev) mode
-# ---------------------------------------------------------------------------
-
-def _render_upload(
-    uploaded, tier1_s: float, tier2_s: float, conf: float, skip: int,
-    model_path: str | None, imgsz: int = 640,
-) -> None:
-    path = _tmp_path(uploaded)
-    total, fps = _probe(path)
-    if total <= 0:
-        st.error("Could not read this video file.")
-        return
-
-    # Include the weights file's mtime, not just its path: promoting a new
-    # checkpoint overwrites models/baby_detector.pt in place, so a path-only
-    # key would keep serving detections from the previous model.
-    model_stamp = ""
-    if model_path and Path(model_path).exists():
-        model_stamp = str(int(Path(model_path).stat().st_mtime))
-    cache_key = f"_presence_{path}_{conf}_{skip}_{int(fps)}_{model_path}_{imgsz}_{model_stamp}"
-    if cache_key not in st.session_state:
-        detector = PersonBabyDetector(model_path, confidence_threshold=conf, device="cpu", imgsz=imgsz)
-        with st.spinner(f"Detecting people/babies (every {skip} frame(s)) — one-time pass..."):
-            st.session_state[cache_key] = run_presence(
-                source=str(path), detector=detector, fps=int(fps), skip=skip
+    samples: list[Sample] = []
+    progress = st.progress(0.0, text="Running the detector (cached after this)…")
+    for n, i in enumerate(range(0, total, step)):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ok, bgr = cap.read()
+        if not ok:
+            continue
+        timestamp = len(samples) / fps
+        frame = Frame(index=len(samples), timestamp=timestamp, bgr=bgr)
+        samples.append(
+            Sample(
+                index=len(samples),
+                timestamp=timestamp,
+                detections=list(detector.detect(frame)),
+                jpeg=cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes(),
             )
-    presence = st.session_state[cache_key]
+        )
+        if total:
+            progress.progress(min(1.0, (i + step) / total))
+    cap.release()
+    progress.empty()
+    return samples
 
-    # Cheap replay under current thresholds. Banner-only in dev (no external sends
-    # while scrubbing); the AlertDispatcher path is exercised in live mode.
-    collected: list[BabyAloneAlert] = []
-    notifier = BabyAloneNotifier(banner_sink=collected.append)
-    statuses = evaluate_isolation(presence, tier1_s, tier2_s, notifier=notifier, source_label=uploaded.name)
 
-    st.caption(f"**{uploaded.name}** · {total} frames @ {fps:.0f} fps · detection sampled every {skip} frame(s)")
-    _render_banner(collected)
+class ReplayDetector:
+    """Serves the cached detections back to the pipeline by frame index.
 
-    st.divider()
-    st.subheader("Annotated playback")
-    # Rendered once per (video, model, thresholds) and cached. Re-encoding on
-    # every threshold tweak would make the slider unusable.
-    video_key = f"{cache_key}_video_{int(tier1_s)}_{int(tier2_s)}"
-    if video_key not in st.session_state:
-        out = Path(tempfile.gettempdir()) / f"annotated_{abs(hash(video_key))}.mp4"
-        with st.spinner("Rendering annotated video..."):
-            st.session_state[video_key] = _annotated_video(path, statuses, fps, skip, out)
-    rendered = st.session_state[video_key]
-    if rendered is None:
-        st.info("Could not render the annotated video — use the frame inspector below.")
+    Lets the real IsolationPipeline run unmodified during replay - the workbench
+    exercises production code rather than a parallel copy that could drift from
+    it.
+    """
+
+    def __init__(self, samples: list[Sample]) -> None:
+        self._by_index = {s.index: s.detections for s in samples}
+
+    def detect(self, frame: Frame) -> list[Detection]:
+        return list(self._by_index.get(frame.index, []))
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — the cheap replay, re-runs on every slider move
+# ---------------------------------------------------------------------------
+
+
+def replay(samples: list[Sample], params: dict, fps: float) -> list:
+    """Run the real pipeline over cached detections with the current settings."""
+    accumulator = IsolationAccumulator(
+        decay_k=params["decay_k"],
+        child_absent_grace_seconds=params["grace"],
+        possible_seconds=params["possible"],
+        probable_seconds=params["probable"],
+        confirmed_seconds=params["confirmed"],
+        escalated_seconds=params["escalated"],
+    )
+    estimator = AdultStateEstimator(
+        enter_window_seconds=params["enter_window"],
+        enter_fraction=params["enter_fraction"],
+        exit_window_seconds=params["exit_window"],
+        exit_fraction=params["exit_fraction"],
+    )
+    scene = SceneHealthAssessor(
+        min_rms_contrast=params["min_contrast"],
+        min_windowed_confidence=params["min_conf"],
+        required_soft_signals=params["required_signals"],
+    )
+    detector = ReplayDetector(samples)
+    pipeline = IsolationPipeline(
+        detector,
+        verifier=RetrospectiveVerifier(detector, min_frames=params["verifier_min_frames"])
+        if params["verify"]
+        else None,
+        fps=fps,
+        buffer_seconds=max(60.0, len(samples) / fps + 1),
+        accumulator=accumulator,
+        estimator=estimator,
+        scene_assessor=scene,
+        tracker=Tracker(
+            max_age_frames=params["track_age"],
+            class_switch_penalty=params["class_penalty"],
+        ),
+        ladder=EscalationLadder(demote_to_seconds=params["possible"] * 0.99),
+        health_monitor=CameraHealthMonitor(unreadable_seconds=params["unreadable"]),
+        async_verification=False,
+        jpeg_quality=None,
+    )
+
+    outputs = []
+    for sample in samples:
+        bgr = cv2.imdecode(np.frombuffer(sample.jpeg, np.uint8), cv2.IMREAD_COLOR)
+        out = pipeline.process(Frame(sample.index, sample.timestamp, bgr))
+        outputs.append((out, estimator.observed_fractions()))
+    pipeline.close()
+    return outputs
+
+
+def to_frame(outputs) -> pd.DataFrame:
+    rows = []
+    for out, (enter_frac, exit_frac) in outputs:
+        rows.append({
+            "t": out.timestamp,
+            "index": out.frame_index,
+            "credit": out.credit_seconds,
+            "stage": out.stage.name,
+            "state": out.adult_state.value,
+            "healthy": out.scene_healthy,
+            "child": out.child_present,
+            "evidence": out.adult_evidence,
+            "raw": out.raw_detection_count,
+            "tracked": len(out.detections),
+            "wconf": out.windowed_confidence,
+            "enter_frac": enter_frac,
+            "exit_frac": exit_frac,
+            "accruing": out.accruing,
+            "frozen": out.frozen,
+            "alerts": len(out.alerts),
+            "health": len(out.health_alerts),
+        })
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def band(df: pd.DataFrame, column: str, colors: dict, title: str) -> alt.Chart:
+    """A horizontal state band over time — the shape of an episode at a glance."""
+    step = (df["t"].iloc[1] - df["t"].iloc[0]) if len(df) > 1 else 0.2
+    data = df[["t", column]].copy()
+    data["t2"] = data["t"] + step
+    return (
+        alt.Chart(data)
+        .mark_rect()
+        .encode(
+            x=alt.X("t:Q", title=None, scale=alt.Scale(nice=False)),
+            x2="t2:Q",
+            color=alt.Color(
+                f"{column}:N",
+                scale=alt.Scale(domain=list(colors), range=list(colors.values())),
+                legend=alt.Legend(orient="right", title=None),
+            ),
+            tooltip=["t:Q", f"{column}:N"],
+        )
+        .properties(height=44, title=title)
+    )
+
+
+def credit_chart(df: pd.DataFrame, params: dict) -> alt.Chart:
+    line = (
+        alt.Chart(df)
+        .mark_area(line={"color": "#2C6A5E"}, color="#2C6A5E", opacity=0.18)
+        .encode(
+            x=alt.X("t:Q", title="seconds"),
+            y=alt.Y("credit:Q", title="isolation credit (s)"),
+            tooltip=["t:Q", "credit:Q", "stage:N"],
+        )
+    )
+    rules = []
+    for name, key, color in (
+        ("possible", "possible", "#3E7A4E"),
+        ("probable", "probable", "#9C6316"),
+        ("confirmed", "confirmed", "#A33A2E"),
+        ("escalated", "escalated", "#6B1E17"),
+    ):
+        value = params[key]
+        if value <= df["credit"].max() * 1.6 or value <= 60:
+            rules.append(
+                alt.Chart(pd.DataFrame({"y": [value], "label": [name]}))
+                .mark_rule(strokeDash=[4, 4], color=color)
+                .encode(y="y:Q")
+            )
+    return alt.layer(line, *rules).properties(height=230)
+
+
+def draw(bgr: np.ndarray, out, scale: float = 1.0) -> np.ndarray:
+    img = bgr.copy()
+    for det in out.detections:
+        color = CHILD_BGR if det.class_name == "child" else ADULT_BGR
+        cv2.rectangle(img, (det.x1, det.y1), (det.x2, det.y2), color, 2)
+        tag = f"#{det.track_id} {det.class_name} {det.confidence:.2f}"
+        cv2.putText(img, tag, (det.x1, max(14, det.y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+
+    banner = f"{out.stage.name}  credit {out.credit_seconds:5.1f}s  adult {out.adult_state.value}"
+    if not out.scene_healthy:
+        banner += "  [SCENE UNREADABLE]"
+    cv2.rectangle(img, (0, 0), (img.shape[1], 26), (24, 24, 24), -1)
+    cv2.putText(img, banner, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                (240, 240, 240), 1, cv2.LINE_AA)
+    if scale != 1.0:
+        img = cv2.resize(img, None, fx=scale, fy=scale)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def stage_panel(out, fractions, params: dict) -> None:
+    """The chain, in order, with what each stage actually decided on."""
+    enter_frac, exit_frac = fractions
+
+    def pct(value):
+        return "—" if value is None else f"{value:.0%}"
+
+    detected = ", ".join(
+        f"{d.class_name} {d.confidence:.2f}" for d in out.detections
+    ) or "nothing"
+
+    if out.adult_state is AdultState.PRESENT:
+        why = f"adult seen in {pct(enter_frac)} of last {params['enter_window']:.0f}s ≥ {params['enter_fraction']:.0%}"
+    elif out.adult_state is AdultState.ABSENT:
+        missing = None if exit_frac is None else 1 - exit_frac
+        why = f"adult missing in {pct(missing)} of last {params['exit_window']:.0f}s ≥ {params['exit_fraction']:.0%}"
     else:
-        # Cap the display width instead of letting Streamlit stretch to the
-        # container. Portrait clips (one of ours is 356x640) would otherwise be
-        # upscaled ~4x, which just magnifies compression artifacts and makes the
-        # detections harder to judge, not easier.
-        probe = cv2.VideoCapture(str(rendered))
-        native_w = int(probe.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-        native_h = int(probe.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
-        probe.release()
-        portrait = native_h > native_w
-        display_w = min(native_w, 420 if portrait else 860)
-        st.video(str(rendered), width=display_w)
-        st.caption(
-            f"{native_w}x{native_h} · plays at {fps / max(skip, 1):.1f} fps — the rate "
-            "detection actually ran at, so the clip runs in real time rather than "
-            "implying frames we never analysed."
-        )
+        why = "neither condition met — holding"
 
-    st.divider()
-    st.subheader("Frame inspector")
-    idx = st.slider("Frame", 0, len(statuses) - 1, 0)
-    status = statuses[idx]
+    if out.frozen:
+        credit_note = "frozen (scene unknown, child unseen, or stream gap)"
+    elif out.accruing:
+        credit_note = "accruing at real time"
+    elif out.adult_state is AdultState.PRESENT:
+        credit_note = f"decaying at {params['decay_k']:.0f}× real time"
+    else:
+        credit_note = "idle"
 
-    col_img, col_meta = st.columns([3, 2])
-    with col_img:
-        bgr = _frame_at(path, status.frame_index)
-        if bgr is None:
-            st.warning("Could not decode this frame.")
-        else:
-            st.image(cv2.cvtColor(_draw_boxes(bgr, status), cv2.COLOR_BGR2RGB), use_container_width=True)
-    with col_meta:
-        _status_line(status, tier1_s, tier2_s)
-
-    st.divider()
-    st.subheader("Isolation timeline")
-    _timeline(statuses, tier1_s, tier2_s)
-
-
-# ---------------------------------------------------------------------------
-# Live (prod-shaped) mode
-# ---------------------------------------------------------------------------
-
-def _render_live(url: str, max_seconds: int, tier1_s: float, tier2_s: float,
-                 conf: float, skip: int, send_alerts: bool, model_path: str | None,
-                 imgsz: int = 640) -> None:
-    st.caption(f"Live source: `{url}` · running up to {max_seconds}s")
-
-    if not st.button("Start live monitoring", type="primary"):
-        st.info("Press **Start live monitoring** to open the feed and run the baby-alone loop.")
-        return
-
-    banner_area = st.container()
-    collected: list[BabyAloneAlert] = []
-
-    dispatcher = None
-    if send_alerts:
-        dispatcher = AlertDispatcher(
-            telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN"),
-            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID"),
-            webhook_url=os.environ.get("WEBHOOK_URL"),
-            webhook_secret=os.environ.get("WEBHOOK_SECRET"),
-        )
-    notifier = BabyAloneNotifier(banner_sink=collected.append, alert_dispatcher=dispatcher)
-
-    detector = PersonBabyDetector(model_path, confidence_threshold=conf, device="cpu", imgsz=imgsz)
-    status_ph = st.empty()
-    fired: list[BabyAloneAlert] = []
-
-    start = time.time()
-    try:
-        for status in stream_baby_alone(
-            source=url, detector=detector, tier1_seconds=tier1_s, tier2_seconds=tier2_s,
-            notifier=notifier, fps=15, skip=skip, source_label=url,
-        ):
-            if time.time() - start > max_seconds:
-                break
-            with status_ph.container():
-                _status_line(status, tier1_s, tier2_s)
-            if collected:
-                fired.extend(collected)
-                collected.clear()
-                with banner_area:
-                    _render_banner(fired)
-    except RuntimeError as exc:
-        st.error(f"Could not open live source `{url}`: {exc}")
-        return
-
-    st.success("Live run finished (reached time limit or stream ended).")
+    rows = [
+        ("1 · Detector", f"{out.raw_detection_count} raw → {detected}"),
+        ("2 · Scene health",
+         ("healthy" if out.scene_healthy else "DEGRADED — " + "; ".join(out.scene_reasons))
+         + (f"   (windowed conf {out.windowed_confidence:.3f})" if out.windowed_confidence else "")),
+        ("3 · Tracker", f"{len(out.detections)} tracks: "
+                        + (", ".join(f"#{d.track_id}={d.class_name}" for d in out.detections) or "none")),
+        ("4 · Adult evidence", f"{out.adult_state.value.upper()} — {why}"),
+        ("5 · Accumulator", f"credit {out.credit_seconds:.1f}s — {credit_note}"),
+        ("6 · Ladder", out.stage.name + (
+            f" — {len(out.alerts)} alert(s)" if out.alerts else " — no action")),
+        ("7 · Verifier",
+         ("pending" if out.verification_pending else
+          (out.verification.outcome.value.upper() if out.verification else "idle"))),
+        ("8 · Camera health",
+         f"{len(out.health_alerts)} event(s)" if out.health_alerts else "ok"),
+    ]
+    # Rendered as markdown rather than a dataframe: the reasoning column is the
+    # whole point of this panel and a table truncates it to a tooltip.
+    lines = ["| Stage | What it decided |", "|---|---|"]
+    lines += [f"| **{name}** | {detail} |" for name, detail in rows]
+    st.markdown("\n".join(lines))
+    if out.notes:
+        st.markdown("**Notes**")
+        for note in out.notes:
+            st.caption(f"· {note}")
 
 
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    st.set_page_config(page_title="Baby-Alone Workbench", page_icon="👶", layout="wide")
-    st.title("👶 Baby-Alone Detector — Dev Workbench")
-    st.caption("Stage 1 anchor feature: is a baby alone (no adult) for longer than a configurable duration?")
 
-    cfg = _default_config()
-
+def sidebar() -> dict:
     st.sidebar.header("Source")
-    mode = st.sidebar.radio("Mode", ["Upload video (dev)", "Live feed (prod)"])
+    try:
+        from model_training import config as tconfig
 
-    st.sidebar.header("Alone-duration thresholds")
-    tier1_s = st.sidebar.slider(
-        "Alert if alone for (seconds)", 1.0, 900.0,
-        float(cfg.isolation_tier1_minutes) * 60.0, 1.0,
-    )
-    tier2_s = st.sidebar.slider(
-        "Escalate if alone for (seconds)", tier1_s + 1.0, 1800.0,
-        max(float(cfg.isolation_tier2_minutes) * 60.0, tier1_s + 1.0), 1.0,
-    )
+        presets = [Path(c) for c in tconfig.ISOLATION_EVAL_CLIPS if Path(c).is_file()]
+    except Exception:
+        presets = []
 
-    st.sidebar.header("Detection")
-    conf = st.sidebar.slider("Detection confidence", 0.1, 0.9, 0.5, 0.05)
-    skip = st.sidebar.slider("Detect every Nth frame", 1, 15, 5, 1)
+    uploaded = st.sidebar.file_uploader("Video", type=["mp4", "mov", "avi", "mkv"])
+    clip = None
+    if uploaded is not None:
+        tmp = Path(tempfile.gettempdir()) / uploaded.name
+        tmp.write_bytes(uploaded.getbuffer())
+        clip = tmp
+    elif presets:
+        chosen = st.sidebar.selectbox(
+            "or an evaluation clip", presets, format_func=lambda p: p.stem[:38]
+        )
+        clip = chosen
 
     st.sidebar.header("Model")
     choices = registry.available()
-    if not choices:
-        st.sidebar.error("No trained checkpoints found — falling back to the size heuristic.")
-        model_path, imgsz = None, 640
-    else:
-        default = registry.default()
-        chosen = st.sidebar.selectbox(
-            "Detector", choices,
-            index=choices.index(default) if default in choices else 0,
-            format_func=lambda c: c.label,
+    preferred = registry.default()
+    default_index = next(
+        (i for i, c in enumerate(choices) if preferred and c.key == preferred.key), 0
+    )
+    model = st.sidebar.selectbox(
+        "Checkpoint", choices, index=default_index, format_func=lambda c: c.label
+    ) if choices else None
+    if model:
+        st.sidebar.caption(f"{model.note}  ·  inference at {model.imgsz}px")
+
+    fps = st.sidebar.slider("Sample rate (fps)", 1.0, 10.0, 5.0, 1.0)
+    conf = st.sidebar.slider("Detector confidence", 0.10, 0.90, 0.35, 0.05)
+    st.sidebar.caption("Changing these two re-runs inference. Everything below replays instantly.")
+
+    p = {"clip": clip, "model": model, "fps": fps, "conf": conf}
+
+    with st.sidebar.expander("Adult evidence (hysteresis)", expanded=True):
+        p["enter_window"] = st.slider("Enter window (s)", 2.0, 60.0, 10.0, 1.0)
+        p["enter_fraction"] = st.slider("Enter fraction", 0.1, 1.0, 0.5, 0.05)
+        p["exit_window"] = st.slider("Exit window (s)", 2.0, 60.0, 20.0, 1.0)
+        p["exit_fraction"] = st.slider("Exit fraction", 0.1, 1.0, 0.9, 0.05)
+        if (1 - p["exit_fraction"]) >= p["enter_fraction"]:
+            st.error("No hysteresis band: both conditions can hold at once.")
+
+    with st.sidebar.expander("Isolation accumulator", expanded=True):
+        p["decay_k"] = st.slider("Decay K (× real time)", 1.0, 30.0, 6.0, 1.0)
+        st.caption(f"10s of adult presence erases {p['decay_k'] * 10:.0f}s of credit.")
+        p["grace"] = st.slider("Child-absent grace (s)", 1.0, 120.0, 30.0, 1.0)
+
+    with st.sidebar.expander("Escalation ladder", expanded=True):
+        p["possible"] = st.slider("POSSIBLE (s)", 1.0, 120.0, 15.0, 1.0)
+        p["probable"] = st.slider("PROBABLE (s)", 2.0, 300.0, 60.0, 1.0)
+        p["confirmed"] = st.slider("CONFIRMED (s)", 3.0, 600.0, 120.0, 5.0)
+        p["escalated"] = st.slider("ESCALATED (s)", 4.0, 1800.0, 600.0, 10.0)
+        rungs = [p["possible"], p["probable"], p["confirmed"], p["escalated"]]
+        if any(b <= a for a, b in zip(rungs, rungs[1:])):
+            st.error("Ladder thresholds must strictly increase.")
+
+    with st.sidebar.expander("Scene health"):
+        p["min_contrast"] = st.slider("Min RMS contrast", 0.0, 0.4, 0.10, 0.01)
+        p["min_conf"] = st.slider("Min windowed confidence", 0.0, 0.95, 0.55, 0.05)
+        p["required_signals"] = st.slider("Soft signals to degrade", 1, 3, 2, 1)
+
+    with st.sidebar.expander("Tracker"):
+        p["track_age"] = st.slider("Max coast age (frames)", 1, 60, 10, 1)
+        p["class_penalty"] = st.slider("Class-switch penalty", 0.0, 1.0, 0.2, 0.05)
+
+    with st.sidebar.expander("Verifier & health"):
+        p["verify"] = st.checkbox("Run retrospective verification", value=True)
+        p["verifier_min_frames"] = st.slider("Verifier min frames", 3, 60, 15, 1)
+        p["unreadable"] = st.slider("Camera-unreadable alert (s)", 10.0, 600.0, 300.0, 10.0)
+
+    return p
+
+
+def main() -> None:
+    st.set_page_config(page_title="Isolation Workbench", page_icon="👁️", layout="wide")
+    st.title("Isolation v1 — workbench")
+
+    p = sidebar()
+    if p["clip"] is None or p["model"] is None:
+        st.info("Choose a clip and a checkpoint in the sidebar to begin.")
+        return
+
+    samples = detect_pass(
+        str(p["clip"]), str(p["model"].path), p["model"].imgsz, p["conf"], p["fps"]
+    )
+    if not samples:
+        st.error("No frames decoded from that clip.")
+        return
+
+    outputs = replay(samples, p, p["fps"])
+    df = to_frame(outputs)
+
+    alerts = [(o.timestamp, a) for o, _ in outputs for a in o.alerts]
+    health = [(o.timestamp, a) for o, _ in outputs for a in o.health_alerts]
+    verdicts = [(o.timestamp, o.verification) for o, _ in outputs if o.verification]
+
+    cols = st.columns(6)
+    cols[0].metric("Frames", len(df))
+    cols[1].metric("Duration", f"{df['t'].iloc[-1]:.0f}s")
+    cols[2].metric("Peak credit", f"{df['credit'].max():.1f}s")
+    order = list(STAGE_COLOR)
+    cols[3].metric("Highest stage", max(df["stage"], key=order.index))
+    cols[4].metric("Alerts", len(alerts))
+    cols[5].metric("Scene degraded", f"{(~df['healthy']).mean():.0%}")
+
+    st.altair_chart(credit_chart(df, p), use_container_width=True)
+    st.altair_chart(
+        alt.vconcat(
+            band(df, "stage", STAGE_COLOR, "Escalation stage"),
+            band(df, "state", STATE_COLOR, "Adult state"),
+        ).resolve_scale(color="independent"),
+        use_container_width=True,
+    )
+
+    tab_frame, tab_events, tab_signals, tab_data = st.tabs(
+        ["Frame inspector", "Events", "Signals", "Raw data"]
+    )
+
+    with tab_frame:
+        idx = st.slider("Frame", 0, len(samples) - 1, min(len(samples) - 1, len(samples) // 2))
+        out, fractions = outputs[idx]
+        left, right = st.columns([3, 4])
+        with left:
+            bgr = cv2.imdecode(np.frombuffer(samples[idx].jpeg, np.uint8), cv2.IMREAD_COLOR)
+            st.image(draw(bgr, out), use_container_width=True,
+                     caption=f"t={out.timestamp:.1f}s  ·  frame {out.frame_index}")
+        with right:
+            st.markdown("**Stage by stage, for this frame**")
+            stage_panel(out, fractions, p)
+
+    with tab_events:
+        if alerts:
+            st.markdown("**Isolation alerts**")
+            st.dataframe(pd.DataFrame([
+                {"t": f"{t:.1f}s", "tier": a.tier, "stage": a.stage.name,
+                 "credit": f"{a.credit_seconds:.1f}s", "confidence": a.confidence.value,
+                 "message": a.message}
+                for t, a in alerts
+            ]), hide_index=True, use_container_width=True)
+        else:
+            st.success("No isolation alerts fired with these settings.")
+
+        if verdicts:
+            st.markdown("**Verification**")
+            st.dataframe(pd.DataFrame([
+                {"t": f"{t:.1f}s", "outcome": v.outcome.value, "frames": v.frames_examined,
+                 "degraded": f"{v.degraded_fraction:.0%}",
+                 "hindsight only": v.hindsight_only, "notes": " · ".join(v.notes)}
+                for t, v in verdicts
+            ]), hide_index=True, use_container_width=True)
+
+        if health:
+            st.markdown("**Camera health**")
+            st.dataframe(pd.DataFrame([
+                {"t": f"{t:.1f}s", "kind": a.kind.value, "message": a.message}
+                for t, a in health
+            ]), hide_index=True, use_container_width=True)
+
+        notes = [(o.timestamp, n) for o, _ in outputs for n in o.notes]
+        if notes:
+            st.markdown("**Pipeline notes**")
+            st.dataframe(pd.DataFrame(
+                [{"t": f"{t:.1f}s", "note": n} for t, n in notes]
+            ), hide_index=True, use_container_width=True)
+
+    with tab_signals:
+        st.caption("The raw signals each stage decided on. Detector output is fixed; "
+                   "everything else moves with the sidebar.")
+        st.altair_chart(
+            alt.Chart(df).transform_fold(
+                ["evidence", "enter_frac", "exit_frac"], as_=["signal", "value"]
+            ).mark_line().encode(
+                x=alt.X("t:Q", title="seconds"),
+                y=alt.Y("value:Q", title=None, scale=alt.Scale(domain=[0, 1])),
+                color=alt.Color("signal:N", legend=alt.Legend(orient="top", title=None)),
+            ).properties(height=200),
+            use_container_width=True,
         )
-        model_path, imgsz = str(chosen.path), chosen.imgsz
-        st.sidebar.caption(chosen.note)
-        # imgsz is not cosmetic: it comes from the run's own args.yaml, and a
-        # 960-trained model run at 640 loses most of its small-object recall
-        # with nothing to indicate anything went wrong.
-        st.sidebar.caption(f"Inference at **{imgsz}px** (matches how it was trained).")
+        st.altair_chart(
+            alt.Chart(df).transform_fold(["raw", "tracked"], as_=["series", "count"])
+            .mark_line().encode(
+                x=alt.X("t:Q", title="seconds"),
+                y=alt.Y("count:Q", title="detections"),
+                color=alt.Color("series:N", legend=alt.Legend(orient="top", title=None)),
+            ).properties(height=160),
+            use_container_width=True,
+        )
 
-    if mode.startswith("Upload"):
-        uploaded = st.sidebar.file_uploader("Video file", type=["mp4", "mov", "avi", "mkv"])
-        if uploaded is None:
-            st.info("⬅️ Upload a clip to inspect the baby-alone detector frame by frame.")
-            return
-        _render_upload(uploaded, tier1_s, tier2_s, conf, skip, model_path, imgsz)
-    else:
-        url = st.sidebar.text_input("RTSP URL or webcam index", value="0")
-        max_seconds = st.sidebar.slider("Max run time (seconds)", 5, 120, 20, 5)
-        send_alerts = st.sidebar.checkbox("Also send prod alerts (Telegram/webhook)", value=False)
-        if send_alerts:
-            st.sidebar.caption("Requires real TELEGRAM_*/WEBHOOK_URL in .env; no-ops if unset.")
-        _render_live(url, max_seconds, tier1_s, tier2_s, conf, skip, send_alerts, model_path, imgsz)
+    with tab_data:
+        st.dataframe(df, use_container_width=True, height=460)
+        st.download_button("Download as CSV", df.to_csv(index=False),
+                           file_name=f"{Path(str(p['clip'])).stem}_replay.csv")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,174 @@
+"""Workbench logic, tested without a browser.
+
+Streamlit rendering cannot be asserted here, but the parts that can be wrong in
+ways that matter can: that replay drives the *real* pipeline rather than a copy
+that will drift from it, that the parameters wired to sliders actually change
+what they claim to, and that the per-frame explanation matches the state it
+claims to explain.
+"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import pytest
+
+import inspector
+from nannycam.isolation.accumulator import IsolationStage
+from nannycam.isolation.evidence import AdultState
+from nannycam.types import Detection
+
+FPS = 5.0
+
+
+def sample(index, detections, seed=None):
+    rng = np.random.default_rng(index if seed is None else seed)
+    bgr = rng.integers(40, 220, (180, 320, 3), dtype=np.uint8)
+    jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+    return inspector.Sample(
+        index=index, timestamp=index / FPS, detections=detections, jpeg=jpeg
+    )
+
+
+def child(conf=0.9):
+    return Detection(class_name="child", confidence=conf, x1=100, y1=100, x2=130, y2=130)
+
+
+def adult(conf=0.9):
+    return Detection(class_name="adult", confidence=conf, x1=0, y1=0, x2=40, y2=40)
+
+
+def samples(n, detections_for):
+    return [sample(i, detections_for(i)) for i in range(n)]
+
+
+def params(**overrides):
+    base = dict(
+        enter_window=10.0, enter_fraction=0.5, exit_window=20.0, exit_fraction=0.9,
+        decay_k=6.0, grace=30.0,
+        possible=3.0, probable=6.0, confirmed=10.0, escalated=20.0,
+        min_contrast=0.10, min_conf=0.55, required_signals=2,
+        track_age=10, class_penalty=0.2,
+        verify=False, verifier_min_frames=15, unreadable=300.0,
+    )
+    base.update(overrides)
+    return base
+
+
+class TestReplayDrivesTheRealPipeline:
+    def test_a_child_alone_escalates(self):
+        outputs = inspector.replay(samples(300, lambda i: [child()]), params(), FPS)
+        assert any(o.stage is IsolationStage.CONFIRMED for o, _ in outputs)
+        assert any(o.alerts for o, _ in outputs)
+
+    def test_an_attended_child_does_not(self):
+        outputs = inspector.replay(
+            samples(300, lambda i: [child(), adult()]), params(), FPS
+        )
+        assert not any(o.alerts for o, _ in outputs)
+        assert outputs[-1][0].adult_state is AdultState.PRESENT
+
+    def test_replay_is_deterministic(self):
+        """A workbench you cannot trust to repeat itself is not an instrument."""
+        data = samples(120, lambda i: [child()])
+        first = inspector.replay(data, params(), FPS)
+        second = inspector.replay(data, params(), FPS)
+        assert [o.credit_seconds for o, _ in first] == [o.credit_seconds for o, _ in second]
+
+
+class TestSlidersActuallyDoSomething:
+    """Each of these would look fine on screen while changing nothing."""
+
+    def test_decay_k_changes_how_fast_credit_clears(self):
+        def credit_after_adult(k):
+            data = samples(200, lambda i: [child()] if i < 150 else [child(), adult()])
+            outputs = inspector.replay(data, params(decay_k=k), FPS)
+            return outputs[-1][0].credit_seconds
+
+        assert credit_after_adult(30.0) < credit_after_adult(2.0)
+
+    def test_ladder_thresholds_change_the_stage_reached(self):
+        data = samples(200, lambda i: [child()])
+        low = inspector.replay(data, params(confirmed=10.0), FPS)
+        high = inspector.replay(data, params(confirmed=500.0, escalated=900.0), FPS)
+        assert max(o.stage for o, _ in low) > max(o.stage for o, _ in high)
+
+    def test_exit_window_changes_when_isolation_starts(self):
+        """Compared at onset, not at the end: credit saturates at the ceiling
+        (escalated x headroom), so both settings finish identical and the
+        endpoint hides the very difference this asserts."""
+        def onset(window):
+            outputs = inspector.replay(
+                samples(300, lambda i: [child()]), params(exit_window=window), FPS
+            )
+            return next(o.timestamp for o, _ in outputs if o.credit_seconds > 0)
+
+        assert onset(4.0) < onset(40.0)
+
+    def test_scene_floor_changes_the_unknown_gate(self):
+        data = samples(200, lambda i: [child()])
+        permissive = inspector.replay(data, params(min_contrast=0.01), FPS)
+        strict = inspector.replay(data, params(min_contrast=0.99), FPS)
+        assert all(o.scene_healthy for o, _ in permissive)
+        assert not any(o.scene_healthy for o, _ in strict)
+        assert not any(o.alerts for o, _ in strict), "a degraded scene must not alert"
+
+    def test_verification_toggle_changes_alert_confidence(self):
+        data = samples(300, lambda i: [child()])
+        off = inspector.replay(data, params(verify=False), FPS)
+        on = inspector.replay(data, params(verify=True, verifier_min_frames=5), FPS)
+        confidences = lambda outs: {a.confidence.value for o, _ in outs for a in o.alerts}
+        assert confidences(off) == {"unverified"}
+        assert confidences(on) == {"verified"}
+
+
+class TestExplanationMatchesState:
+    def test_fractions_are_reported_alongside_the_state(self):
+        outputs = inspector.replay(samples(200, lambda i: [child()]), params(), FPS)
+        out, (enter_frac, exit_frac) = outputs[-1]
+        assert out.adult_state is AdultState.ABSENT
+        assert exit_frac == pytest.approx(0.0), "no adult seen, so the exit window is empty"
+
+    def test_present_state_is_backed_by_a_high_enter_fraction(self):
+        outputs = inspector.replay(
+            samples(200, lambda i: [child(), adult()]), params(), FPS
+        )
+        out, (enter_frac, _) = outputs[-1]
+        assert out.adult_state is AdultState.PRESENT
+        assert enter_frac >= 0.5
+
+
+class TestDataFrame:
+    def test_every_column_the_charts_need_exists(self):
+        df = inspector.to_frame(
+            inspector.replay(samples(120, lambda i: [child()]), params(), FPS)
+        )
+        for column in ("t", "credit", "stage", "state", "healthy", "evidence",
+                       "raw", "tracked", "enter_frac", "exit_frac", "accruing"):
+            assert column in df.columns, f"missing {column!r}"
+        assert len(df) == 120
+
+    def test_stage_names_all_have_colours(self):
+        df = inspector.to_frame(
+            inspector.replay(samples(300, lambda i: [child()]), params(), FPS)
+        )
+        assert set(df["stage"]) <= set(inspector.STAGE_COLOR)
+        assert set(df["state"]) <= set(inspector.STATE_COLOR)
+
+
+class TestAnnotation:
+    def test_draw_returns_rgb_of_the_same_size(self):
+        data = samples(60, lambda i: [child(), adult()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        img = inspector.draw(bgr, outputs[-1][0])
+        assert img.shape == bgr.shape
+        assert img.dtype == np.uint8
+
+    def test_draw_does_not_mutate_the_source_frame(self):
+        data = samples(60, lambda i: [child()])
+        outputs = inspector.replay(data, params(), FPS)
+        bgr = cv2.imdecode(np.frombuffer(data[-1].jpeg, np.uint8), cv2.IMREAD_COLOR)
+        before = bgr.copy()
+        inspector.draw(bgr, outputs[-1][0])
+        assert np.array_equal(bgr, before)
