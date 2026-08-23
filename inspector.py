@@ -28,8 +28,11 @@ Run: ``streamlit run inspector.py``
 
 from __future__ import annotations
 
+import platform
+import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,6 +71,51 @@ STATE_COLOR = {
     "absent": "#A33A2E",
     "unknown": "#6A5F8C",
 }
+
+
+# ---------------------------------------------------------------------------
+# Live sources
+# ---------------------------------------------------------------------------
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def list_cameras() -> list[tuple[int, str]]:
+    """Attached capture devices as (index, name), in the order OpenCV sees them.
+
+    An iPhone on the same Apple ID shows up here through Continuity Camera and
+    behaves like any other webcam, which makes it the cheapest possible stand-in
+    for a wall-mounted CCTV feed: real optics, real lighting, real motion, real
+    streaming latency. The live path has no other test coverage.
+
+    Names come from system_profiler because "Black iPhone Camera" is a far more
+    useful thing to choose from a list than "index 2".
+    """
+    if platform.system() != "Darwin":
+        return [(i, f"Camera {i}") for i in range(4)]
+    try:
+        out = subprocess.run(
+            ["system_profiler", "SPCameraDataType"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return [(i, f"Camera {i}") for i in range(4)]
+
+    names = [
+        line.strip().rstrip(":")
+        for line in out.splitlines()
+        if line.strip().endswith(":") and line.startswith("    ") and not line.startswith("      ")
+    ]
+    return list(enumerate(names)) or [(i, f"Camera {i}") for i in range(4)]
+
+
+def open_source(source: int | str) -> cv2.VideoCapture:
+    """Open a camera index or stream URL, preferring AVFoundation on macOS."""
+    if isinstance(source, int) and platform.system() == "Darwin":
+        cap = cv2.VideoCapture(source, cv2.CAP_AVFOUNDATION)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    return cv2.VideoCapture(source)
 
 
 # ---------------------------------------------------------------------------
@@ -349,30 +397,192 @@ def stage_panel(out, fractions, params: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Live mode
+# ---------------------------------------------------------------------------
+
+
+def build_pipeline(detector, params: dict, fps: float, buffer_seconds: float, label: str):
+    """The same construction the replay path uses, so the two cannot diverge."""
+    return IsolationPipeline(
+        detector,
+        verifier=RetrospectiveVerifier(detector, min_frames=params["verifier_min_frames"])
+        if params["verify"] else None,
+        fps=fps,
+        buffer_seconds=buffer_seconds,
+        source_label=label,
+        accumulator=IsolationAccumulator(
+            decay_k=params["decay_k"],
+            child_absent_grace_seconds=params["grace"],
+            possible_seconds=params["possible"],
+            probable_seconds=params["probable"],
+            confirmed_seconds=params["confirmed"],
+            escalated_seconds=params["escalated"],
+        ),
+        estimator=AdultStateEstimator(
+            enter_window_seconds=params["enter_window"],
+            enter_fraction=params["enter_fraction"],
+            exit_window_seconds=params["exit_window"],
+            exit_fraction=params["exit_fraction"],
+        ),
+        scene_assessor=SceneHealthAssessor(
+            min_rms_contrast=params["min_contrast"],
+            min_windowed_confidence=params["min_conf"],
+            required_soft_signals=params["required_signals"],
+        ),
+        tracker=Tracker(
+            max_age_frames=params["track_age"],
+            class_switch_penalty=params["class_penalty"],
+        ),
+        ladder=EscalationLadder(demote_to_seconds=params["possible"] * 0.99, source_label=label),
+        health_monitor=CameraHealthMonitor(
+            unreadable_seconds=params["unreadable"], source_label=label
+        ),
+        async_verification=True,
+    )
+
+
+def render_live(source: int | str, label: str, p: dict, max_seconds: float) -> None:
+    """Stream a live source through the pipeline, exactly as production would.
+
+    This is the only path that exercises real streaming: variable frame arrival,
+    inference that may not keep up with the camera, and a ring buffer filling in
+    real time. Everything else in this workbench replays a file.
+    """
+    cap = open_source(source)
+    if not cap.isOpened():
+        st.error(f"Could not open **{label}**.")
+        if platform.system() == "Darwin":
+            st.markdown(
+                "On macOS this is almost always a permissions grant, not a broken "
+                "device. The app running Streamlit (Terminal, iTerm, or your IDE) "
+                "needs camera access:\n\n"
+                "**System Settings → Privacy & Security → Camera**, enable the app, "
+                "then fully quit and reopen it — the grant is only picked up on "
+                "launch.\n\n"
+                "For an iPhone specifically: same Apple ID, Wi-Fi and Bluetooth on, "
+                "and the phone locked with its rear camera facing the scene."
+            )
+        return
+
+    detector = PersonBabyDetector(
+        str(p["model"].path), confidence_threshold=p["conf"], device="cpu"
+    )
+    pipeline = build_pipeline(detector, p, p["fps"], 600.0, label)
+
+    head = st.columns(5)
+    slot_frame, slot_panel = st.columns([3, 4])
+    frame_box, panel_box = slot_frame.empty(), slot_panel.empty()
+    chart_box, event_box = st.empty(), st.empty()
+
+    history: list[dict] = []
+    events: list[dict] = []
+    started = time.monotonic()
+    index = 0
+    interval = 1.0 / p["fps"]
+    next_due = started
+
+    st.caption(
+        "Use the **Stop** control in the Streamlit toolbar (top right) to end early. "
+        "Achieved FPS below is what inference actually managed — if it sits well "
+        "under the target, the detector is the bottleneck, not the camera."
+    )
+
+    try:
+        while time.monotonic() - started < max_seconds:
+            ok, bgr = cap.read()
+            if not ok:
+                st.warning("Stream ended or dropped a frame it could not recover.")
+                break
+
+            now = time.monotonic()
+            if now < next_due:
+                time.sleep(max(0.0, next_due - now))
+            next_due += interval
+
+            elapsed = time.monotonic() - started
+            out = pipeline.process(Frame(index=index, timestamp=elapsed, bgr=bgr))
+            index += 1
+
+            history.append({"t": elapsed, "credit": out.credit_seconds})
+            for alert in out.alerts:
+                events.append({"t": f"{elapsed:.1f}s", "kind": f"tier {alert.tier}",
+                               "detail": alert.message})
+            for alert in out.health_alerts:
+                events.append({"t": f"{elapsed:.1f}s", "kind": alert.kind.value,
+                               "detail": alert.message})
+
+            achieved = index / elapsed if elapsed > 0 else 0.0
+            head[0].metric("Elapsed", f"{elapsed:.0f}s")
+            head[1].metric("Achieved FPS", f"{achieved:.1f}", f"target {p['fps']:.0f}")
+            head[2].metric("Credit", f"{out.credit_seconds:.1f}s")
+            head[3].metric("Stage", out.stage.name)
+            head[4].metric("Alerts", sum(e["kind"].startswith("tier") for e in events))
+
+            frame_box.image(draw(bgr, out), use_container_width=True)
+            with panel_box.container():
+                stage_panel(out, pipeline.estimator.observed_fractions(), p)
+            if len(history) % 5 == 0:
+                chart_box.altair_chart(
+                    credit_chart(pd.DataFrame(history).assign(stage=out.stage.name), p),
+                    use_container_width=True,
+                )
+            if events:
+                event_box.dataframe(pd.DataFrame(events[-12:]), hide_index=True,
+                                    use_container_width=True)
+    finally:
+        cap.release()
+        pipeline.close()
+    st.success(f"Stopped after {index} frames.")
+
+
+# ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
 
 
 def sidebar() -> dict:
     st.sidebar.header("Source")
-    try:
-        from model_training import config as tconfig
+    mode = st.sidebar.radio(
+        "Mode", ["Recorded clip", "Live camera / RTSP"],
+        help="Recorded replays instantly as you tune. Live streams in real time "
+             "and is the only path that exercises real streaming behaviour.",
+    )
 
-        presets = [Path(c) for c in tconfig.ISOLATION_EVAL_CLIPS if Path(c).is_file()]
-    except Exception:
-        presets = []
+    clip, live_source, live_label, max_seconds = None, None, "", 60.0
+    if mode == "Recorded clip":
+        try:
+            from model_training import config as tconfig
 
-    uploaded = st.sidebar.file_uploader("Video", type=["mp4", "mov", "avi", "mkv"])
-    clip = None
-    if uploaded is not None:
-        tmp = Path(tempfile.gettempdir()) / uploaded.name
-        tmp.write_bytes(uploaded.getbuffer())
-        clip = tmp
-    elif presets:
-        chosen = st.sidebar.selectbox(
-            "or an evaluation clip", presets, format_func=lambda p: p.stem[:38]
-        )
-        clip = chosen
+            presets = [Path(c) for c in tconfig.ISOLATION_EVAL_CLIPS if Path(c).is_file()]
+        except Exception:
+            presets = []
+
+        uploaded = st.sidebar.file_uploader("Upload a video", type=["mp4", "mov", "avi", "mkv"])
+        if uploaded is not None:
+            tmp = Path(tempfile.gettempdir()) / uploaded.name
+            tmp.write_bytes(uploaded.getbuffer())
+            clip = tmp
+        elif presets:
+            clip = st.sidebar.selectbox(
+                "or an evaluation clip", presets, format_func=lambda p: p.stem[:38]
+            )
+    else:
+        kind = st.sidebar.radio("Feed", ["Attached camera", "RTSP / HTTP stream"])
+        if kind == "Attached camera":
+            cameras = list_cameras()
+            picked = st.sidebar.selectbox(
+                "Device", cameras, format_func=lambda c: f"{c[1]}  (index {c[0]})"
+            )
+            live_source, live_label = picked[0], picked[1]
+            if "iPhone" in picked[1]:
+                st.sidebar.success(
+                    "Continuity Camera: lock the phone, rear camera facing the scene, "
+                    "and prop it where a wall camera would sit."
+                )
+        else:
+            url = st.sidebar.text_input("Stream URL", value="rtsp://")
+            live_source, live_label = url, url
+        max_seconds = st.sidebar.slider("Run for (seconds)", 10.0, 600.0, 60.0, 10.0)
 
     st.sidebar.header("Model")
     choices = registry.available()
@@ -390,7 +600,11 @@ def sidebar() -> dict:
     conf = st.sidebar.slider("Detector confidence", 0.10, 0.90, 0.35, 0.05)
     st.sidebar.caption("Changing these two re-runs inference. Everything below replays instantly.")
 
-    p = {"clip": clip, "model": model, "fps": fps, "conf": conf}
+    p = {
+        "clip": clip, "model": model, "fps": fps, "conf": conf,
+        "mode": mode, "live_source": live_source, "live_label": live_label,
+        "max_seconds": max_seconds,
+    }
 
     with st.sidebar.expander("Adult evidence (hysteresis)", expanded=True):
         p["enter_window"] = st.slider("Enter window (s)", 2.0, 60.0, 10.0, 1.0)
@@ -436,8 +650,24 @@ def main() -> None:
     st.title("Isolation v1 — workbench")
 
     p = sidebar()
-    if p["clip"] is None or p["model"] is None:
-        st.info("Choose a clip and a checkpoint in the sidebar to begin.")
+    if p["model"] is None:
+        st.error("No checkpoints found in models/. Run model_training.consolidate_models.")
+        return
+
+    if p["mode"] == "Live camera / RTSP":
+        st.caption(
+            f"Live from **{p['live_label']}** — the only path that exercises real "
+            "streaming: variable frame arrival, inference that may not keep up, and a "
+            "ring buffer filling in real time."
+        )
+        if st.button("Start live run", type="primary"):
+            render_live(p["live_source"], p["live_label"], p, p["max_seconds"])
+        else:
+            st.info("Set your parameters in the sidebar, then start the run.")
+        return
+
+    if p["clip"] is None:
+        st.info("Upload a video or pick an evaluation clip in the sidebar to begin.")
         return
 
     samples = detect_pass(

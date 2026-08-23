@@ -16,7 +16,7 @@ import pytest
 import inspector
 from nannycam.isolation.accumulator import IsolationStage
 from nannycam.isolation.evidence import AdultState
-from nannycam.types import Detection
+from nannycam.types import Detection, Frame
 
 FPS = 5.0
 
@@ -172,3 +172,76 @@ class TestAnnotation:
         before = bgr.copy()
         inspector.draw(bgr, outputs[-1][0])
         assert np.array_equal(bgr, before)
+
+
+class TestLiveSources:
+    def test_cameras_are_enumerated_with_names(self):
+        cameras = inspector.list_cameras.__wrapped__()
+        assert cameras, "no capture devices reported"
+        assert all(isinstance(i, int) and isinstance(n, str) and n for i, n in cameras)
+
+    def test_indices_are_contiguous_from_zero(self):
+        """The name list is only useful if position matches the OpenCV index."""
+        cameras = inspector.list_cameras.__wrapped__()
+        assert [i for i, _ in cameras] == list(range(len(cameras)))
+
+    def test_a_file_path_opens_as_a_source(self):
+        """Lets the live loop be exercised without a camera or a permission grant."""
+        from model_training import config as tconfig
+
+        clips = [c for c in tconfig.ISOLATION_EVAL_CLIPS if c.is_file()]
+        if not clips:
+            pytest.skip("no clips available")
+        cap = inspector.open_source(str(clips[0]))
+        try:
+            assert cap.isOpened()
+            ok, frame = cap.read()
+            assert ok and frame is not None
+        finally:
+            cap.release()
+
+    def test_a_bad_source_reports_closed_rather_than_raising(self):
+        cap = inspector.open_source("/nonexistent/definitely-not-a-stream.mp4")
+        try:
+            assert not cap.isOpened()
+        finally:
+            cap.release()
+
+
+class TestLiveAndReplayShareConstruction:
+    """The live path and the replay path must not drift apart."""
+
+    def test_build_pipeline_honours_the_same_parameters(self):
+        data = samples(200, lambda i: [child()])
+        detector = inspector.ReplayDetector(data)
+        pipeline = inspector.build_pipeline(
+            detector, params(), FPS, buffer_seconds=120.0, label="test"
+        )
+        try:
+            assert pipeline.accumulator.decay_k == params()["decay_k"]
+            assert pipeline.accumulator.possible_seconds == params()["possible"]
+            assert pipeline.estimator.enter_window_seconds == params()["enter_window"]
+            assert pipeline.tracker.max_age_frames == params()["track_age"]
+        finally:
+            pipeline.close()
+
+    def test_built_pipeline_reaches_the_same_verdict_as_replay(self):
+        data = samples(300, lambda i: [child()])
+        detector = inspector.ReplayDetector(data)
+        pipeline = inspector.build_pipeline(
+            detector, params(), FPS, buffer_seconds=120.0, label="test"
+        )
+        try:
+            live_like = [
+                pipeline.process(Frame(s.index, s.timestamp,
+                                       cv2.imdecode(np.frombuffer(s.jpeg, np.uint8),
+                                                    cv2.IMREAD_COLOR)))
+                for s in data
+            ]
+        finally:
+            pipeline.close()
+        replayed = inspector.replay(data, params(), FPS)
+        assert live_like[-1].stage is replayed[-1][0].stage
+        assert live_like[-1].credit_seconds == pytest.approx(
+            replayed[-1][0].credit_seconds, abs=0.01
+        )
