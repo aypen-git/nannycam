@@ -1,4 +1,8 @@
-"""Impact and shake rule gates."""
+"""Hit and shake heuristics. EXPERIMENTAL and not connected to monitoring.
+
+Unvalidated geometry on pose keypoints, kept for research. Nothing in
+``nannycam.monitor`` imports this package, and a test holds it to that.
+"""
 
 from nannycam.impact.impact_gate import (
     ImpactDiagnostics,

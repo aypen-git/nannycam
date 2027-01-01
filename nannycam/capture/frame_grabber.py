@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections import deque
+import time
 from pathlib import Path
 from typing import Iterator
 
 import cv2
 import numpy as np
 
+from nannycam.capture.ring_buffer import FrameRingBuffer
+from nannycam.capture.source import file_fps
 from nannycam.types import Frame
 
 
@@ -28,13 +30,31 @@ class FrameGrabber:
     Args:
         source: RTSP URL or local video file path.
         buffer_seconds: Ring-buffer capacity in seconds of footage.
-        fps: Target frames-per-second (used for buffer sizing and clip timing).
+        fps: Frames per second for buffer sizing and clip timing. ``None`` (default)
+            uses a file's own rate, and the clock for a live source. Passing the
+            wrong number for a file makes every duration measured from it wrong.
     """
 
-    def __init__(self, source: str, buffer_seconds: int = 30, fps: int = 15) -> None:
+    def __init__(
+        self,
+        source: str,
+        buffer_seconds: int = 30,
+        fps: float | None = None,
+        jpeg_quality: int | None = None,
+    ) -> None:
         self.source = source
-        self.fps = fps
-        self._buffer: deque[Frame] = deque(maxlen=buffer_seconds * fps)
+        self._explicit_fps = fps is not None
+        self.fps = float(fps) if fps else 15.0
+        self._buffer_seconds = buffer_seconds
+        self._jpeg_quality = jpeg_quality
+        self._opened_at = 0.0
+        # jpeg_quality=None keeps raw frames, which is what a 30-second dev
+        # buffer wants. Production sets a quality: at the 10-minute buffer the
+        # v1 architecture calls for, raw frames are 2.05 GB per camera against
+        # 0.14 GB encoded - four raw cameras exceed an entire 8 GB device.
+        self._buffer = FrameRingBuffer(
+            seconds=buffer_seconds, fps=self.fps, jpeg_quality=jpeg_quality
+        )
         self._cap: cv2.VideoCapture | None = None
         self._frame_index = 0
         self._is_file = Path(source).exists()
@@ -49,6 +69,12 @@ class FrameGrabber:
         self._cap = cv2.VideoCapture(source)
         if not self._cap.isOpened():
             raise RuntimeError(f"Failed to open video source: {self.source}")
+        self._opened_at = time.monotonic()
+        if self._is_file and not self._explicit_fps:
+            self.fps = file_fps(self._cap)
+            self._buffer = FrameRingBuffer(
+                seconds=self._buffer_seconds, fps=self.fps, jpeg_quality=self._jpeg_quality
+            )
 
     def close(self) -> None:
         """Release the underlying OpenCV capture."""
@@ -71,7 +97,10 @@ class FrameGrabber:
         if not ok:
             return None
 
-        timestamp = self._frame_index / self.fps
+        if self._is_file or self._explicit_fps:
+            timestamp = self._frame_index / self.fps
+        else:
+            timestamp = time.monotonic() - self._opened_at
         frame = Frame(index=self._frame_index, timestamp=timestamp, bgr=bgr.copy())
         self._buffer.append(frame)
         self._frame_index += 1
@@ -113,17 +142,17 @@ class FrameGrabber:
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
 
-        anchor_ts = self._buffer[-1].timestamp
+        anchor_ts = self._buffer.latest().timestamp
         start_ts = anchor_ts - seconds_before
         end_ts = anchor_ts + seconds_after
 
-        selected = [f for f in self._buffer if start_ts <= f.timestamp <= end_ts]
+        selected = self._buffer.window(start_ts, end_ts)
 
         # For live streams, read forward until we cover seconds_after.
         frames_needed = int(seconds_after * self.fps)
         while (
             not self._is_file
-            and len(selected) < len([f for f in self._buffer if f.timestamp >= start_ts]) + frames_needed
+            and len(selected) < len(self._buffer.window(start_ts, float("inf"))) + frames_needed
         ):
             extra = self.read()
             if extra is None:

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nannycam</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body data-latest="{{ alerts[0].event_id if alerts else '' }}">
+  <header>
+    <h1>Nannycam</h1>
+    <form method="post" action="{{ url_for('logout') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button>Sign out</button>
+    </form>
+  </header>
+  {% if status and status.demo %}
+  <p class="demo">Demo. The room and the detections are simulated. No camera is connected.</p>
+  {% endif %}
+
+  {% if status %}
+  <section class="now" aria-label="Right now">
+    <img id="live" src="{{ url_for('live') }}" alt="Latest camera picture">
+    <div>
+      <p id="state" class="state" role="status">Checking…</p>
+      <p id="why" class="muted"></p>
+      <dl>
+        <dt>Child</dt><dd id="child">–</dd>
+        <dt>Adult</dt><dd id="adult">–</dd>
+        <dt>Alone for</dt><dd id="alone">–</dd>
+        <dt>Crying</dt><dd id="crying">–</dd>
+        <dt>Alerts go to</dt><dd id="channels">–</dd>
+      </dl>
+      <div class="bar" aria-hidden="true"><span id="fill"></span></div>
+    </div>
+  </section>
+  {% endif %}
+
+  <section aria-label="Alerts">
+    <h2>Alerts</h2>
+    {% if not alerts %}<p class="muted">Nothing yet.</p>{% endif %}
+    {% for a in alerts %}
+    <article class="alert {{ a.source }}{% if a.tier >= 2 %} urgent{% endif %}">
+      {% if a.snapshot_path %}
+      <a href="{{ url_for('snapshot', event_id=a.event_id) }}"><img src="{{ url_for('snapshot', event_id=a.event_id) }}" alt="Picture from this alert" loading="lazy"></a>
+      {% endif %}
+      <div>
+        <p>{{ a.message }}</p>
+        <p class="muted">{{ clock(a.created_at) }}{% if a.undelivered %} · <strong>not delivered yet</strong>{% endif %}</p>
+        {% if a.source in ('isolation', 'crying') %}
+        <form method="post" action="{{ url_for('feedback', event_id=a.event_id) }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          {% if a.feedback %}
+          <span class="verdict">{{ 'False alarm' if a.feedback == 'false_alarm' else 'It was real' }}</span>
+          <button name="verdict" value="">Undo</button>
+          {% else %}
+          <button name="verdict" value="false_alarm">False alarm</button>
+          <button name="verdict" value="real">It was real</button>
+          {% endif %}
+        </form>
+        {% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </section>
+  <footer class="muted">Nannycam helps you supervise. It misses things and it raises false alarms, so never rely on it to keep a child safe.</footer>
+</body>
+</html>

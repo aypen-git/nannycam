@@ -1,54 +1,37 @@
 # Nannycam
 
-Edge-AI baby monitoring pipeline — modular Python packages for video capture, detection, pose estimation, presence/isolation logic, cry classification, impact heuristics, event scoring, alerts, and a review dashboard.
+Nannycam watches a room through a camera you already own. If a child seems to have been alone for longer than you allow, it sends you a message with a picture.
 
-Built following the [Week 0–7 dev plan](Dev_Plan_Weeks_0-7_Cloud_GPU.md).
+It runs on your own computer. Video is analysed there and is not uploaded.
 
-## Quick start
+![The dashboard while an adult leaves a drawn room, the alone timer fills, and two alerts arrive](docs/media/demo.gif)
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
+*The demo mode: a drawn room with scripted detections, running through the real alert logic and dashboard, with shorter times than normal. No footage of real people is used.*
 
-cp .env.example .env   # edit thresholds and credentials
+> **Nannycam helps you supervise. It does not replace you.** It misses things and it raises false alarms. Never rely on it to keep a child safe. It does not detect abuse.
 
-python scripts/verify_imports.py
-```
+## Try it
 
-## Baby-alone detector + workbench
-
-The Stage-1 anchor feature: detect when a baby is alone in the room (present,
-no adult) continuously for longer than a **configurable duration**, and fire a
-notification. The detection logic is source-agnostic — the same code runs on an
-uploaded file (dev) or a live RTSP / webcam feed (prod).
-
-Core modules:
-
-* `nannycam/baby_alone.py` — `run_presence` (detection pass) + `evaluate_isolation`
-  (cheap threshold replay) for the dev workbench, and `stream_baby_alone` (live
-  generator) for a real-time feed. Both share `BabyAloneDetector`.
-* `nannycam/notify.py` — `BabyAloneNotifier` fans alerts to a Streamlit banner
-  now, and to `AlertDispatcher` (Telegram / webhook) when its credentials are
-  set (dormant otherwise).
-
-### Streamlit workbench
+You need Python 3.10 to 3.13 and [Git LFS](https://git-lfs.com), which holds the trained models.
 
 ```bash
-streamlit run inspector.py
+git clone https://github.com/aypen-git/nannycam.git && cd nannycam && ./start.sh demo
 ```
 
-* **Upload mode (dev)** — drop in a clip, scrub frames, watch `baby_present` /
-  `adult_present` / the isolation timer, and see the alert banner. Detection is
-  cached so moving the duration sliders re-evaluates instantly.
-* **Live mode (prod)** — point it at an RTSP URL or webcam index; it runs the
-  same detection code as a real-time loop and fires the notifier live.
+On a Linux server without a desktop, first run `sudo apt install libgl1 libglib2.0-0 libportaudio2`.
 
-> Baby-vs-adult is a Stage-1 size heuristic on pretrained YOLO — good enough to
-> tune the isolation logic, replaced by the Stage-2.1 fine-tune. It flickers on
-> real footage, which can reset the "continuously alone" timer; that's expected
-> at this stage.
+The first run installs everything. Then open http://localhost:8080 with the password it prints.
+
+## Watch a camera
+
+1. Run `./start.sh check` once. It creates `.env` and tests each part.
+2. In `.env`, set `VIDEO_SOURCE` to a webcam number (`0`) or a stream (`rtsp://user:password@192.168.1.20:554/stream`).
+   Put the camera close to the child, in a well-lit room. [Distance and darkness matter a lot](#where-it-fails-most).
+3. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, or `WEBHOOK_URL`. The file says how to get them.
+4. Run `./start.sh test-alert`, and check that your phone gets it.
+5. Run `./start.sh`.
+
+Monitoring is its own process. You can close the browser. If it crashes, `start.sh` starts it again. To have it start with the computer, use Docker.
 
 ### Docker
 
@@ -56,204 +39,100 @@ streamlit run inspector.py
 docker compose up --build
 ```
 
-Open http://localhost:8501. The image bakes in the pretrained YOLO weights
-and `test-fixtures/` clips, so it needs no network access or host repo at
-runtime. `.env` (if present) is passed through for threshold defaults; the
-UI falls back to built-in defaults if it's missing.
+The image contains the trained models and needs no internet to analyse video. Set `TZ` in `.env` so alerts show local time. On a Mac or Windows, Docker cannot reach a webcam, so use a network camera or `./start.sh`.
 
-## Project layout
+### Check a recording
 
-```
-nannycam/
-├── capture/          FrameGrabber       — file / RTSP / webcam ingestion + ring buffer
-├── detect/           PersonBabyDetector — YOLO person/baby boxes
-├── pose/             PoseEstimator      — keypoints per detection
-├── tracker/          Tracker            — persistent IDs (IoU matching)
-├── presence/         IsolationMonitor   — baby-alone tier timers
-├── baby_alone.py     BabyAloneDetector  — source-agnostic baby-alone detection
-├── notify.py         BabyAloneNotifier  — banner now, Telegram/webhook later
-├── audio/            CryClassifier      — cry/no-cry windows
-│                     CryAccumulator     — unattended-crying episodes
-├── impact/           ImpactGate         — proximity → velocity → recoil
-├── scorer/           EventScorer        — fuse events → Tier 0–3
-├── alerts/           AlertDispatcher    — Telegram + webhook
-├── dashboard/        MonitoringDashboard — Flask alert review UI
-└── types.py          Shared dataclasses (Frame, Detection, PipelineEvent, …)
+```bash
+./start.sh analyze clip.mp4 --alone-minutes 2 --snapshots alerts/
 ```
 
-Each package exposes **one primary class** (plus small helper types where needed). Import from the package root:
+## What it tells you
 
-```python
-from nannycam.capture import FrameGrabber
-from nannycam.detect import PersonBabyDetector
-from nannycam.pose import PoseEstimator
-from nannycam.presence import IsolationMonitor
-from nannycam.audio import CryClassifier, CryAccumulator
-from nannycam.impact import ImpactGate
-from nannycam.scorer import EventScorer
-from nannycam.alerts import AlertDispatcher
-from nannycam.dashboard import MonitoringDashboard
-```
+| Message | When |
+|---|---|
+| Child appears to be alone | After 5 minutes, and again after 15. Change both in `.env`. |
+| Crying, no adult in view | After 30 seconds of crying. Off until you set `AUDIO_SOURCE`. |
+| Camera offline, and back | No picture, or a frozen one, for 60 seconds. |
+| Picture unreadable | Too dark, blurred or covered for 5 minutes. |
+| Something is wrong | Picture analysis fails, the computer is too slow, or sound stops. |
+| Monitoring started, stopped | Every time. |
 
-## How the modules connect
+Alone and crying alerts carry a picture and a **False alarm** button, in Telegram and on the dashboard. Your answers are saved so the settings can be tuned. They do not silence later alerts.
+
+If a message cannot be sent, it is retried for 12 hours and survives a restart. The dashboard shows what is waiting.
+
+**What it cannot tell you:** that its own computer lost power or internet. For that, point `HEARTBEAT_URL` at a dead-man's-switch service.
+
+## How well it works
+
+We checked the shipped model (`v7f11`) on public photos from Open Images. These are ordinary snapshots, not nursery cameras, so treat the figures as a rough guide.
+
+| Test | Result |
+|---|---|
+| 347 photos of children with no adult labelled | Read correctly in 77% |
+| 400 photos with a child and an adult | Wrongly read as "child alone" in 20% |
+| 40 recordings of a crying baby (ESC-10) | 34 recognised |
+| 360 recordings of nine other sounds, such as dogs and rain | 0 mistaken for crying |
+
+Those are single pictures. The alert logic adds up evidence over minutes, which removes brief mistakes. It cannot remove a mistake the model makes about a scene every time. **Test it in your own room**, with and without an adult, before you trust it with anything.
+
+### Where it fails most
+
+A second check of the same model, on a different set of public photos, found two serious weak spots:
+
+- **Small or distant children.** When a child filled less than a fifth of the picture height, the model found only 34% of them. From a fifth to about a third, it found 77%. This test shrank photos onto pictures of empty rooms.
+- **Night.** In simulated night pictures (grey, darkened, with added noise), it correctly found only 4% of children under about four. This was not real infrared footage, which is untested. **Do not rely on Nannycam in the dark or with a night-vision picture.**
+
+When the model does not find the child, no "alone" alert is sent, and nothing warns you that the child was missed.
+
+**Place the camera close to the child**, so that the child fills at least a third of the picture height, and keep the room well lit. Avoid a wide view from a high corner. Make sure an adult in the room would be in view too. Then check on the dashboard that the child is marked "in view" everywhere they play or sleep.
+
+Not tested: real infrared night vision, several cameras, long unattended runs of days, and crying against speech or television.
+
+**Hit and shake detection is an unvalidated experiment.** The code is in `nannycam/impact` for research. Monitoring does not use it, and no setting turns it on.
+
+## Privacy
+
+- Video is analysed on your computer. Pictures leave it only in Telegram alerts, or in webhook calls if you turn on `WEBHOOK_INCLUDE_SNAPSHOT`.
+- Sound is scored in memory, about one second at a time, and dropped. It is never saved or sent.
+- Alerts and their pictures are deleted after 30 days.
+- The dashboard always needs a password and answers this computer only. `DASHBOARD_HOST=0.0.0.0` opens it to your network. It has no encryption, so do not expose it to the internet.
+- Recording people can need their consent. Tell anyone who works or stays in the room, and check your local law.
+
+## How it decides
 
 ```mermaid
 flowchart LR
-    subgraph ingest
-        CAP[FrameGrabber]
-        AUD[CryClassifier]
-    end
-
-    subgraph vision
-        DET[PersonBabyDetector]
-        POS[PoseEstimator]
-    end
-
-    subgraph logic
-        PRE[IsolationMonitor]
-        CRY[CryAccumulator]
-        IMP[ImpactGate]
-    end
-
-    SC[EventScorer]
-    AL[AlertDispatcher]
-    DB[MonitoringDashboard]
-
-    CAP -->|Frame| DET
-    DET -->|Detection| POS
-    DET -->|baby/adult booleans| PRE
-    POS -->|pose history| IMP
-
-    AUD -->|CrySample| CRY
-    PRE -->|IsolationEvent| SC
-    CRY -->|UnattendedCryingEvent| SC
-    IMP -->|ImpactGateResult| SC
-
-    SC -->|PipelineEvent tier ≥ 1| AL
-    SC -->|PipelineEvent| DB
-    CAP -->|dump_clip on alert| DB
+  camera[Camera] --> detector[Child or adult?]
+  detector --> evidence[Evidence over seconds]
+  evidence --> timer[Alone timer]
+  timer --> second[Second look at the footage]
+  second --> alert[Telegram, webhook, dashboard]
+  sound[Sound] --> cry[Crying?] --> alert
 ```
 
-### Per-frame video path
+- An adult counts as present or gone only after several seconds of evidence, so one wrong frame changes nothing.
+- When an adult is present, the timer runs down six times faster than it ran up. Walking past is not supervision.
+- If the picture is unreadable, the timer pauses. "Cannot see" never counts as "alone".
+- Halfway to an alert, the footage is checked again, forwards and backwards. If that finds an adult, the timer is wound back.
 
-1. **`FrameGrabber`** reads BGR frames from an RTSP URL or local MP4 and maintains a seconds-sized ring buffer for clip export.
-2. **`PersonBabyDetector`** runs YOLO on each frame → bounding boxes tagged `baby`, `adult`, or `person`.
-3. **`PoseEstimator`** crops each box and returns skeleton keypoints (used by impact logic and debug overlays).
-4. Derive **`PresenceFrame`** booleans (`baby_present`, `adult_present`) from tracked detections and feed **`IsolationMonitor`**.
+`streamlit run inspector.py` opens a workbench that shows every step on a recording. Install it with `pip install -e '.[workbench]'`.
 
-### Audio path (parallel)
+## Development
 
-5. Short microphone windows go to **`CryClassifier`** → **`CryAccumulator`**, which groups cry segments and fires when accumulated duration exceeds the threshold **and** no adult is present.
-
-### Impact path
-
-6. Rolling **`PoseResult`** history per track ID feeds **`ImpactGate`**: wrist-to-baby proximity → keypoint velocity spike → baby recoil within N frames. A separate action-recognition model (Week 6) confirms before tier-2 escalation.
-
-### Scoring & output
-
-7. **`EventScorer`** is pure rule logic — no ML — mapping module events to severity:
-
-   | Tier | Trigger |
-   |------|---------|
-   | 0 | Weak / partial signal — log only |
-   | 1 | Isolation tier 1 **or** unattended crying |
-   | 2 | Impact confirmed **or** isolation tier 2 |
-   | 3 | Repeated tier-2 within rolling window |
-
-8. Tier ≥ 1 events go to **`AlertDispatcher`** (Telegram photo + message, optional webhook JSON) and **`MonitoringDashboard`** (list, clip playback, false-alarm feedback → SQLite).
-
-### Example wiring (pseudo-pipeline)
-
-```python
-import os
-from dotenv import load_dotenv
-
-from nannycam.capture import FrameGrabber
-from nannycam.detect import PersonBabyDetector
-from nannycam.pose import PoseEstimator
-from nannycam.presence import IsolationMonitor
-from nannycam.audio import CryClassifier, CryAccumulator
-from nannycam.impact import ImpactGate
-from nannycam.scorer import EventScorer
-from nannycam.alerts import AlertDispatcher
-from nannycam.dashboard import MonitoringDashboard
-from nannycam.types import PresenceFrame
-
-load_dotenv()
-
-grabber = FrameGrabber(os.environ["VIDEO_SOURCE"], buffer_seconds=30, fps=15)
-detector = PersonBabyDetector(os.environ["YOLO_MODEL_PATH"])
-pose = PoseEstimator()
-isolation = IsolationMonitor(
-    tier1_minutes=float(os.environ["ISOLATION_TIER1_MINUTES"]),
-    tier2_minutes=float(os.environ["ISOLATION_TIER2_MINUTES"]),
-)
-cry_acc = CryAccumulator(
-    gap_seconds=float(os.environ["CRY_GAP_SECONDS"]),
-    threshold_seconds=float(os.environ["CRY_ACCUMULATION_THRESHOLD_SECONDS"]),
-)
-impact = ImpactGate(
-    proximity_radius_px=float(os.environ["IMPACT_PROXIMITY_RADIUS_PX"]),
-    velocity_threshold=float(os.environ["IMPACT_VELOCITY_THRESHOLD"]),
-    recoil_window_frames=int(os.environ["IMPACT_RECOIL_WINDOW_FRAMES"]),
-)
-scorer = EventScorer()
-alerts = AlertDispatcher(
-    telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN"),
-    telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID"),
-    webhook_url=os.environ.get("WEBHOOK_URL"),
-)
-dashboard = MonitoringDashboard(
-    db_path=os.environ["DATABASE_PATH"],
-    clips_dir=os.environ["CLIPS_DIR"],
-)
-
-pose_histories: dict[int, list] = {}
-
-with grabber:
-    for frame in grabber:
-        dets = detector.detect(frame)
-        poses = pose.estimate(frame, dets)
-
-        baby_present = any(d.class_name == "baby" for d in dets)
-        adult_present = any(d.class_name in ("adult", "person") for d in dets)
-
-        pf = PresenceFrame(frame.timestamp, baby_present, adult_present)
-        for iso in isolation.update(pf):
-            for ev in scorer.ingest_isolation(iso):
-                dashboard.register(ev)
-                alerts.dispatch(ev)
-
-        for p in poses:
-            pose_histories.setdefault(p.track_id, []).append(p)
-            pose_histories[p.track_id] = pose_histories[p.track_id][-60:]
-
-        if poses:
-            result = impact.check(pose_histories.get(poses[0].track_id, []))
-            for ev in scorer.ingest_impact(result, frame.timestamp):
-                if ev.tier.value >= 1:
-                    clip = grabber.dump_clip(10, 5, f"data/clips/{ev.event_id}.mp4")
-                    ev.clip_path = str(clip)
-                dashboard.register(ev)
-                alerts.dispatch(ev)
+```bash
+pip install -e '.[dev]' && pytest -n auto
 ```
 
-## Configuration
+| Path | What is there |
+|---|---|
+| `nannycam/monitor.py` | The monitoring process |
+| `nannycam/isolation/` | Evidence, timer, second look, camera health |
+| `nannycam/capture/`, `audio/`, `alerts/`, `dashboard/` | Inputs and outputs |
+| `model_training/` | How the detector was trained |
+| `scripts/eval_cry.py` | Repeats the crying measurement |
 
-All tunable thresholds live in `.env` (see `.env.example`). A central `config.py` with validation is the next Week 0 step in the dev plan.
+## Licences
 
-## Development roadmap
-
-| Week | Module focus |
-|------|----------------|
-| 1 | `capture` — ring buffer, clip dump, tests |
-| 2 | `detect` — YOLO fine-tune for baby class |
-| 3 | `pose` + ByteTrack IDs |
-| 4 | `presence` — isolation timers |
-| 5 | `audio` — cry classifier + accumulator |
-| 6 | `impact` — rule chain + action confirmation |
-| 7 | `scorer`, `alerts`, `dashboard`, Docker |
-
-## License
-
-Private / unlicensed — not for redistribution.
+This repository does not have a licence yet, so nobody has permission to reuse the code. It depends on [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), which is AGPL-3.0 unless you buy a commercial licence. The crying model is Google's YAMNet, under Apache-2.0.

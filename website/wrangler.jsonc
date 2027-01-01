@@ -1,0 +1,12 @@
+{
+  "name": "nannycam-site",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "dist" },
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } }],
+  // Run once: npx wrangler d1 create nannycam-waitlist, then paste the id it prints.
+  "d1_databases": [{ "binding": "DB", "database_name": "nannycam-waitlist", "database_id": "00000000-0000-0000-0000-000000000000" }]
+  // To use your own address, add:
+  // "routes": [{ "pattern": "nannycam.benchmarkeverything.com", "custom_domain": true }]
+}

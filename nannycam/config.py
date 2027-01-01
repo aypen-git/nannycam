@@ -28,7 +28,55 @@ class PipelineConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # ``KEY=`` in .env means "not set", so a copied example file never turns
+        # blanks into empty tokens or unparsable numbers.
+        env_ignore_empty=True,
     )
+
+    # -- what to watch -----------------------------------------------------
+    video_source: str | None = Field(
+        default=None, description="Camera index (0), stream URL (rtsp://...) or video file."
+    )
+    camera_name: str = Field(default="Nursery", description="Name used in alerts.")
+    inference_device: str = Field(default="cpu", description="cpu, mps or cuda.")
+
+    # -- who to tell -------------------------------------------------------
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    webhook_include_snapshot: bool = Field(
+        default=False, description="Send the picture to the webhook as base64 JPEG."
+    )
+    heartbeat_url: str | None = Field(
+        default=None,
+        description="Fetched every minute while healthy, for an external dead-man's switch.",
+    )
+
+    # -- dashboard ---------------------------------------------------------
+    dashboard_host: str = "127.0.0.1"
+    dashboard_port: int = Field(default=8080, ge=1, le=65535)
+    dashboard_password: str | None = None
+    dashboard_base_url: str | None = Field(
+        default=None, description="Address put in alerts. Unset leaves the link out."
+    )
+    data_dir: str = Field(default="data", description="Database, snapshots and secrets.")
+    retention_days: float = Field(
+        default=30.0, gt=0, description="Alerts and their pictures are deleted after this."
+    )
+
+    # -- camera faults -----------------------------------------------------
+    camera_offline_seconds: float = Field(
+        default=60.0, ge=5, le=3600, description="No picture for this long sends an alert."
+    )
+
+    # -- crying ------------------------------------------------------------
+    audio_source: str = Field(
+        default="off",
+        description='"off", "camera" (sound from VIDEO_SOURCE), "mic" or "mic:<index>".',
+    )
+    cry_confidence: float = Field(default=0.3, gt=0, lt=1)
 
     yolo_model_path: str | None = Field(
         default=None,
@@ -89,9 +137,8 @@ class PipelineConfig(BaseSettings):
     # tuning is a deployment change - the v1 architecture treats the whole set
     # as an output of the pilot rather than an assumption carried into it.
     #
-    # The legacy isolation_tier1/tier2_minutes above drive the old
-    # presence.IsolationMonitor and are left untouched; the new ladder below
-    # supersedes them once the v1 path is validated alongside.
+    # isolation_tier1/tier2_minutes above are the user-facing controls and set
+    # the ladder below; see _ladder_follows_minutes.
     # ------------------------------------------------------------------
 
     detect_fps: float = Field(
@@ -172,17 +219,17 @@ class PipelineConfig(BaseSettings):
         description="Child out of frame this long ends the episode and clears credit.",
     )
     ladder_possible_seconds: float = Field(
-        default=15.0,
+        default=37.5,
         gt=0,
         description="Credit at which an episode is worth retaining. Above the measured error floor.",
     )
     ladder_probable_seconds: float = Field(
-        default=60.0,
+        default=150.0,
         gt=0,
         description="Credit at which the retrospective verifier runs.",
     )
     ladder_confirmed_seconds: float = Field(
-        default=120.0,
+        default=300.0,
         gt=0,
         description=(
             "Credit at which a verified episode notifies. The single parameter the "
@@ -190,7 +237,7 @@ class PipelineConfig(BaseSettings):
         ),
     )
     ladder_escalated_seconds: float = Field(
-        default=600.0,
+        default=900.0,
         gt=0,
         description="Credit at which a confirmed episode escalates to a secondary contact.",
     )
@@ -207,6 +254,30 @@ class PipelineConfig(BaseSettings):
         gt=0,
         description="Ring buffer length; supplies the +/-5 min clip and the verifier.",
     )
+
+    @model_validator(mode="after")
+    def _ladder_follows_minutes(self) -> PipelineConfig:
+        """Derive the ladder from the two settings people actually change.
+
+        ``ISOLATION_TIER1_MINUTES`` and ``ISOLATION_TIER2_MINUTES`` are the
+        documented controls. The four ``LADDER_*`` rungs remain for tuning, and
+        any that is set explicitly wins.
+        """
+        given = self.model_fields_set
+        minutes_set = given & {"isolation_tier1_minutes", "isolation_tier2_minutes"}
+        if minutes_set and self.isolation_tier2_minutes > self.isolation_tier1_minutes:
+            confirmed = self.isolation_tier1_minutes * 60
+            derived = {
+                "ladder_confirmed_seconds": confirmed,
+                "ladder_escalated_seconds": self.isolation_tier2_minutes * 60,
+                # Same proportions as the defaults: verify at half way.
+                "ladder_probable_seconds": confirmed * 0.5,
+                "ladder_possible_seconds": confirmed * 0.125,
+            }
+            for name, value in derived.items():
+                if name not in given:
+                    object.__setattr__(self, name, value)
+        return self
 
     @model_validator(mode="after")
     def _ladder_is_ordered(self) -> PipelineConfig:

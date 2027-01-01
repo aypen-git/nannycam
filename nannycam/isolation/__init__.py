@@ -17,12 +17,26 @@ This package replaces that with four ideas, each in its own module:
     resets. A three-second transit through frame is not supervision and should
     not erase four minutes.
 
-``scene`` (pending)
+``scene``
     Whether the frame can be reasoned about at all. Feeds the ``UNKNOWN`` state.
+    Pixel statistics catch catastrophe; detector observation quality catches
+    difficulty, and only as an aggregate over a window.
 
 ``ladder``
     Reaching a state is not sending a message. Detection is sensitive;
-    notification is specific, and the retrospective verifier sits between them.
+    notification is specific.
+
+``verifier``
+    Re-reads the buffered window before a parent is woken, forwards and
+    backwards. Hindsight is the one advantage the live path can never have.
+
+``health``
+    What stops UNKNOWN from becoming a quieter kind of silence. A camera that
+    cannot be read reaches the customer as a camera problem, never as nothing.
+
+``pipeline``
+    The flowchart in code: where the eight components have to agree with each
+    other rather than merely work alone.
 
 The rule that must never be relaxed: ``UNKNOWN`` never becomes ``ALONE``.
 Absence of evidence is not evidence of absence, and every state here keeps
@@ -35,7 +49,17 @@ from nannycam.isolation.accumulator import (
     IsolationStatus,
     StageEvent,
 )
-from nannycam.isolation.evidence import AdultState, AdultStateEstimator, EvidenceSample
+from nannycam.isolation.evidence import (
+    AdultState,
+    AdultStateEstimator,
+    ChildPresenceEstimator,
+    EvidenceSample,
+)
+from nannycam.isolation.health import (
+    CameraHealthAlert,
+    CameraHealthMonitor,
+    HealthEventKind,
+)
 from nannycam.isolation.ladder import (
     AlertConfidence,
     EscalationLadder,
@@ -43,18 +67,38 @@ from nannycam.isolation.ladder import (
     LadderOutcome,
     VerificationOutcome,
 )
+from nannycam.isolation.pipeline import IsolationPipeline, PipelineOutput
+from nannycam.isolation.scene import (
+    SceneHealthAssessor,
+    SceneMetrics,
+    SceneVerdict,
+    measure,
+)
+from nannycam.isolation.verifier import RetrospectiveVerifier, VerificationResult
 
 __all__ = [
     "AdultState",
     "AdultStateEstimator",
     "AlertConfidence",
+    "CameraHealthAlert",
+    "ChildPresenceEstimator",
+    "CameraHealthMonitor",
     "EscalationLadder",
     "EvidenceSample",
+    "HealthEventKind",
     "IsolationAccumulator",
     "IsolationAlert",
+    "IsolationPipeline",
     "IsolationStage",
     "IsolationStatus",
     "LadderOutcome",
+    "PipelineOutput",
+    "RetrospectiveVerifier",
+    "SceneHealthAssessor",
+    "SceneMetrics",
+    "SceneVerdict",
     "StageEvent",
     "VerificationOutcome",
+    "VerificationResult",
+    "measure",
 ]

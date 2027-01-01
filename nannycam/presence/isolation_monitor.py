@@ -1,4 +1,8 @@
-"""Isolation timer logic — Scenario B anchor feature."""
+"""Isolation timer logic — Scenario B anchor feature.
+
+.. deprecated:: Superseded by ``nannycam.isolation``. One adult-looking frame resets
+   this timer. Nothing in the product uses it; it stays for older scripts and tests.
+"""
 
 from __future__ import annotations
 

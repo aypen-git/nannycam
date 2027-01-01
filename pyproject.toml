@@ -5,33 +5,36 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nannycam"
 version = "0.1.0"
-description = "Edge-AI baby monitoring pipeline"
+description = "Tells you when a child seems to be alone in a room"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "opencv-python>=4.8.0",
-    "numpy>=1.24.0",
-    "ultralytics>=8.0.0",
-    "scipy>=1.10.0",
+    "opencv-python>=4.8",
+    "numpy>=1.26",
+    "ultralytics>=8.3",          # YOLO11 checkpoints need 8.3 or later
+    "scipy>=1.11",
+    "ai-edge-litert>=1.2",       # runs the crying model
     "sounddevice>=0.4.6",
-    "librosa>=0.10.0",
-    "flask>=3.0.0",
-    "python-telegram-bot>=21.0",
-    "requests>=2.31.0",
-    "python-dotenv>=1.0.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.0.0",
-    "streamlit>=1.35.0",
-    "pandas>=2.0.0",
-    "altair>=5.0.0",
+    "flask>=3.0",
+    "waitress>=3.0",
+    "requests>=2.31",
+    "pydantic>=2.5",
+    "pydantic-settings>=2.2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4.0"]
+workbench = ["streamlit>=1.40", "pandas>=2.0", "altair>=5.0"]
+dev = ["nannycam[workbench]", "pytest>=8.0", "pytest-xdist>=3.5"]
+
+[project.scripts]
+nannycam = "nannycam.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["nannycam*"]
+
+[tool.setuptools.package-data]
+"nannycam.dashboard" = ["templates/*", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

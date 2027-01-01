@@ -1,0 +1,7 @@
+# The workbench has no login, so it answers this computer only.
+[server]
+address = "127.0.0.1"
+headless = true
+
+[browser]
+gatherUsageStats = false

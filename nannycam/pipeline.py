@@ -17,7 +17,7 @@ def run_isolation_pipeline(
     tier1_seconds: float,
     tier2_seconds: float,
     max_frames: int | None = None,
-    fps: int = 15,
+    fps: float | None = None,
     on_frame=None,
 ) -> list[IsolationEvent]:
     """Process a video source and return all isolation events detected.
@@ -91,7 +91,7 @@ def run_perception(
     detector,
     pose_estimator,
     tracker,
-    fps: int = 15,
+    fps: float | None = None,
     max_frames: int | None = None,
     skip: int = 1,
     on_frame=None,

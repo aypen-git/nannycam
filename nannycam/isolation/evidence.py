@@ -124,6 +124,23 @@ class AdultStateEstimator:
     def state(self) -> AdultState:
         return self._state
 
+    def observed_fractions(self) -> tuple[float | None, float | None]:
+        """Share of each trailing window carrying adult evidence, for display.
+
+        The two numbers the state is actually derived from. Exposed because a
+        state with no visible reason is untunable: "ABSENT" tells an operator
+        nothing, "adult seen in 8% of the last 20s, needs under 10%" tells them
+        which way to move the threshold. ``None`` means the window is too thin
+        to support a claim.
+        """
+        if not self._window:
+            return (None, None)
+        now = self._window[-1][0]
+        return (
+            self._fraction(now, self.enter_window_seconds),
+            self._fraction(now, self.exit_window_seconds),
+        )
+
     def update(self, sample: EvidenceSample) -> AdultState:
         """Fold one sample in and return the resulting state."""
         if not sample.scene_healthy:
@@ -176,3 +193,36 @@ class AdultStateEstimator:
         if span < window_seconds * MIN_WINDOW_COVERAGE:
             return None
         return sum(inside) / len(inside)
+
+
+class ChildPresenceEstimator:
+    """Is a child in the room, given a detector that misses some frames?
+
+    The accumulator freezes while the child is unseen. Fed raw frames, that makes
+    the clock run at the speed of the detector's recall: a child found in half the
+    frames takes twice as long to alert on. A short trailing window bridges those
+    misses, and because it asks for a *fraction* rather than any single sighting,
+    a rare false child box in an empty room does not become a child.
+
+    Args:
+        window_seconds: Trailing window. Short, so a child who really leaves stops
+            counting within a few seconds.
+        min_fraction: Share of the window in which a child must be seen.
+    """
+
+    def __init__(self, window_seconds: float = 4.0, min_fraction: float = 0.2) -> None:
+        self.window_seconds = window_seconds
+        self.min_fraction = min_fraction
+        self._window: deque[tuple[float, bool]] = deque()
+
+    def update(self, timestamp: float, child_seen: bool, scene_healthy: bool = True) -> bool:
+        if scene_healthy:
+            self._window.append((timestamp, child_seen))
+        while self._window and self._window[0][0] < timestamp - self.window_seconds:
+            self._window.popleft()
+        if not self._window:
+            return False
+        return sum(seen for _, seen in self._window) / len(self._window) >= self.min_fraction
+
+    def reset(self) -> None:
+        self._window.clear()

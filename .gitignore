@@ -27,6 +27,7 @@ test-fixtures/
 models/*
 !models/MANIFEST.json
 !models/v[0-9]*.pt
+# The crying model is downloaded and checksum-verified at install (Apache-2.0).
 
 # RunPod session state (local cost tracking)
 .runpod/

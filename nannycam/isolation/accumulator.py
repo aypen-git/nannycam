@@ -125,6 +125,14 @@ class IsolationAccumulator:
         return self._credit
 
     @property
+    def possible_seconds(self) -> float:
+        return self._thresholds[IsolationStage.POSSIBLE]
+
+    @property
+    def probable_seconds(self) -> float:
+        return self._thresholds[IsolationStage.PROBABLE]
+
+    @property
     def stage(self) -> IsolationStage:
         return self._stage_for(self._credit)
 
@@ -152,7 +160,10 @@ class IsolationAccumulator:
         # rather than silently trusting the number that follows it.
         discontinuity = dt > self.max_sample_gap_seconds
         if discontinuity:
-            self._child_last_seen = timestamp if child_present else None
+            # Restart the grace period rather than forgetting the child. With no
+            # last-seen time an empty room after an outage would hold its credit
+            # forever, and the next child to walk in would inherit it.
+            self._child_last_seen = timestamp
             return IsolationStatus(
                 timestamp=timestamp,
                 credit_seconds=round(self._credit, 3),
@@ -193,6 +204,16 @@ class IsolationAccumulator:
             discontinuity=False,
             events=events,
         )
+
+    def set_credit(self, seconds: float) -> None:
+        """Overwrite the credit, honouring a verifier verdict.
+
+        The ladder decides and the pipeline applies: an OVERTURN demotes the
+        episode to the POSSIBLE band, a SCENE_DEGRADED clears it outright. The
+        ladder's own high-water mark is what prevents a demoted episode from
+        re-notifying as it climbs back, so this deliberately does not reset it.
+        """
+        self._credit = max(0.0, seconds)
 
     def reset(self) -> None:
         self._credit = 0.0

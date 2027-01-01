@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -81,6 +82,12 @@ class PersonBabyDetector:
 
     def load(self) -> None:
         """Load YOLO weights.  Deferred until first use so imports stay lightweight."""
+        # Ultralytics reports anonymous usage to its servers and can install
+        # packages by itself. Neither belongs in something watching a nursery.
+        # These are read when it is first imported.
+        if self.model_path is not None and self.model_path.exists():
+            os.environ.setdefault("YOLO_OFFLINE", "true")
+        os.environ.setdefault("YOLO_AUTOINSTALL", "false")
         from ultralytics import YOLO
 
         if self.model_path is not None and self.model_path.exists():

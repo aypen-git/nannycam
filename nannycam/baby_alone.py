@@ -1,5 +1,8 @@
 """Baby-alone (isolation) detection — the Stage-1 anchor feature.
 
+.. deprecated:: Superseded by ``nannycam.isolation``. One adult-looking frame resets
+   this timer. Nothing in the product uses it; it stays for older scripts and tests.
+
 'Baby alone' = a baby is present in frame with no adult, continuously, for
 longer than a configurable duration. The logic is deliberately source-agnostic:
 it consumes frames from :class:`~nannycam.capture.FrameGrabber`, which reads an
@@ -167,7 +170,7 @@ class BabyAloneDetector:
 def run_presence(
     source: str,
     detector,
-    fps: int = 15,
+    fps: float | None = None,
     max_frames: int | None = None,
     skip: int = 1,
     adult_classes: tuple[str, ...] = _ADULT_CLASSES,
@@ -246,7 +249,7 @@ def stream_baby_alone(
     tier1_seconds: float,
     tier2_seconds: float,
     notifier: BabyAloneNotifier | None = None,
-    fps: int = 15,
+    fps: float | None = None,
     skip: int = 1,
     source_label: str | None = None,
     adult_classes: tuple[str, ...] = _ADULT_CLASSES,
